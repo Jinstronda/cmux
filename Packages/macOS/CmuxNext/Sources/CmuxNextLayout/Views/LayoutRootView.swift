@@ -685,6 +685,8 @@ public final class LayoutRootView: NSView, FrameNoticeReadersHosting {
     public static var layoutPasses: UInt64 = 0
     /// Panes whose chrome (ring, dim, tab emphasis) a sync re-ran, all windows (`debug.layout_counters`).
     public static var paneChromeUpdates: UInt64 = 0
+    /// Each live-resize step's main-thread time by phase, all windows (`debug.layout_counters` `resize_steps`).
+    public static var resizeSteps = ResizeStepTimes()
 
     override public func layout() {
         super.layout()
@@ -692,7 +694,11 @@ public final class LayoutRootView: NSView, FrameNoticeReadersHosting {
         // A window edge drag runs in AppKit's tracking loop, which the app's event monitor does not see:
         // each live-resize pass notes the drag, so low background work waits until it ends.
         if window?.inLiveResize == true { Interactivity.note(.drag) }
-        fitScreensToBounds()
+        if window?.inLiveResize == true {
+            Self.resizeSteps.measure("root_fit_screens") { fitScreensToBounds() }
+        } else {
+            fitScreensToBounds()
+        }
         updateVisibility()
         if overlayPlane.syncFrame() { overlayIsStale = true }
         flushOverlaySync()
