@@ -694,11 +694,9 @@ public final class LayoutRootView: NSView, FrameNoticeReadersHosting {
         // A window edge drag runs in AppKit's tracking loop, which the app's event monitor does not see:
         // each live-resize pass notes the drag, so low background work waits until it ends.
         if window?.inLiveResize == true { Interactivity.note(.drag) }
-        if window?.inLiveResize == true {
-            Self.resizeSteps.measure("root_fit_screens") { fitScreensToBounds() }
-        } else {
-            fitScreensToBounds()
-        }
+        let fitStart = window?.inLiveResize == true ? ResizeStepTimes.start() : nil
+        fitScreensToBounds()
+        if let fitStart { Self.resizeSteps.record("root_fit_screens", since: fitStart) }
         updateVisibility()
         if overlayPlane.syncFrame() { overlayIsStale = true }
         flushOverlaySync()
