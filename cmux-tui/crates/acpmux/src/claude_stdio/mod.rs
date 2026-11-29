@@ -669,6 +669,9 @@ pub struct Translator {
     path_rules: Arc<path_rules::PathRules>,
     /// Harness magic `dirRules` (dir_rules.rs).
     dir_rules: Arc<dir_rules::DirRules>,
+    /// The partial folders (RFD 0206) this session was told of, once each (`hook_callback.rs`).
+    #[cfg(unix)]
+    partial_said: Arc<std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>>,
     next_control: AtomicI64,
     pub session_id: Mutex<Option<String>>,
     pub acp_session_id: String,
@@ -895,6 +898,8 @@ impl Translator {
             stop_continue: Default::default(),
             path_rules: Default::default(),
             dir_rules: Default::default(),
+            #[cfg(unix)]
+            partial_said: Default::default(),
             next_control: AtomicI64::new(1),
             session_id: Mutex::new(None),
             acp_session_id,
