@@ -1466,6 +1466,20 @@ export class FreestyleProvider implements VMProvider {
     }
   }
 
+  /**
+   * Keep a machine awake at the provider: no idle timeout, no per-run or
+   * lifetime runtime cap, automatic restart on. Idempotent; safe on a
+   * running or paused machine.
+   */
+  async applyNeverSleepPolicy(vmId: string): Promise<void> {
+    await this.deps.client(CREATE_CLEANUP_TIMEOUT_MS).vms.ref(vmId).update({
+      idleTimeoutSeconds: FREESTYLE_PERSISTENT_IDLE_TIMEOUT_SECONDS,
+      maxRunSeconds: FREESTYLE_NO_LIMIT_SECONDS,
+      maxRunTotalSeconds: FREESTYLE_NO_LIMIT_SECONDS,
+      automaticRestart: true,
+    });
+  }
+
   async resume(vmId: string, options?: ResumeOptions): Promise<VMHandle> {
     return withVmSpan(
       "cmux.vm.provider.resume",
@@ -1496,24 +1510,12 @@ export class FreestyleProvider implements VMProvider {
           // non-fatal: the VM is still awake and the next attach can retry.
           if (options?.neverSleep) {
             try {
-              await vm.update({
-                idleTimeoutSeconds: FREESTYLE_PERSISTENT_IDLE_TIMEOUT_SECONDS,
-                maxRunSeconds: FREESTYLE_NO_LIMIT_SECONDS,
-                maxRunTotalSeconds: FREESTYLE_NO_LIMIT_SECONDS,
-                automaticRestart: true,
-              });
+              await this.applyNeverSleepPolicy(vmId);
               span.setAttribute("cmux.vm.idle_timeout_seconds", FREESTYLE_PERSISTENT_IDLE_TIMEOUT_SECONDS);
               span.setAttribute("cmux.vm.never_sleep", true);
             } catch (policyError) {
+              // Non-fatal: the idle cron reapplies it (idlePauseJob.ts).
               recordSpanError(span, policyError);
-              try {
-                await vm.update({
-                  idleTimeoutSeconds: FREESTYLE_PERSISTENT_IDLE_TIMEOUT_SECONDS,
-                  automaticRestart: true,
-                });
-              } catch (fallbackError) {
-                recordSpanError(span, fallbackError);
-              }
             }
           } else if (typeof data.idleTimeoutSeconds === "number" && data.idleTimeoutSeconds >= 0) {
             try {
