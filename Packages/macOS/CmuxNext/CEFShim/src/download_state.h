@@ -274,13 +274,14 @@ class PendingPopups {
 // popup's features and URL, for the popup of `opener` (or, with no opener,
 // the link open of any page) whose URL is `visible`; else 0 (nothing to
 // change). Only a tab noted at its creation (`unmatched`, which it leaves) is
-// matched, and only once. Not yet for a tab with an opener.
+// matched, and only once.
 inline int64_t TakeInsertedCreatedBy(PendingPopups& popups, std::set<int>& unmatched, int browser, int opener,
                                      const std::string& visible, int64_t now_ms, std::string* features,
                                      std::string* url) {
   if (unmatched.erase(browser) == 0) return 0;
   PendingPopup popup;
-  const bool found = opener > 0 ? false : popups.TakeLinkOpen(visible, now_ms, &opener, &popup);
+  const bool found = opener > 0 ? popups.Take(opener, visible, now_ms, &popup)
+                                 : popups.TakeLinkOpen(visible, now_ms, &opener, &popup);
   if (!found) return 0;
   *features = popup.features;
   *url = popup.url;
