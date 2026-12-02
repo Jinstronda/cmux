@@ -131,6 +131,32 @@ extension GhosttyNSView {
 
     @discardableResult
     func insertDroppedPasteboard(_ pasteboard: NSPasteboard) -> Bool {
+        if let preparationService = imageTransferPreparation,
+           let expectedSurface = terminalSurface {
+            let expectedGeneration = expectedSurface.runtimeSurfaceGeneration
+            let request = TerminalPasteboardReadRequest(pasteboard: pasteboard)
+            Task { @MainActor [weak self, weak expectedSurface] in
+                let prepared = await preparationService.prepare(
+                    request: request,
+                    mode: .drop
+                )
+                guard let self,
+                      let expectedSurface,
+                      self.terminalSurface === expectedSurface,
+                      expectedSurface.runtimeSurfaceGeneration == expectedGeneration else {
+                    prepared.cleanupTransferredTemporaryFiles(
+                        using: GhosttyApp.terminalPasteboard
+                    )
+                    return
+                }
+#if DEBUG
+                cmuxDebugLog("terminal.imageDrop.prepared surface=\(expectedSurface.id.uuidString.prefix(5)) " +
+                    "prepared=\(prepared.cmuxDebugDescription)")
+#endif
+                _ = self.executePreparedImageTransfer(prepared, onCancel: {})
+            }
+            return true
+        }
         let prepared = TerminalImageTransferPlanner.prepareSynchronously(
             pasteboard: pasteboard,
             mode: .drop

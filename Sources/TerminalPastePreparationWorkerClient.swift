@@ -72,15 +72,32 @@ struct TerminalPastePreparationWorkerClient: Sendable {
     @Sendable
 #endif
     func captureSnapshot(
-        _ request: TerminalPasteboardContentsCaptureRequest
+        _ request: TerminalPasteboardContentsCaptureRequest,
+        timeout: Duration = .seconds(10)
     ) async throws -> TerminalPasteboardContentsSnapshot? {
-        let result = try await prepare(
-            TerminalPastePreparationRequest(snapshot: request)
-        )
-        guard case .pasteboardSnapshot(let snapshot) = result else {
-            throw TerminalPastePreparationWorkerError.invalidWorkerResponse
+        try await withThrowingTaskGroup(
+            of: TerminalPasteboardContentsSnapshot?.self
+        ) { group in
+            group.addTask {
+                let result = try await self.prepare(
+                    TerminalPastePreparationRequest(snapshot: request),
+                    skipFastPath: true
+                )
+                guard case .pasteboardSnapshot(let snapshot) = result else {
+                    throw TerminalPastePreparationWorkerError.invalidWorkerResponse
+                }
+                return snapshot
+            }
+            group.addTask {
+                try await ContinuousClock().sleep(for: timeout)
+                throw CancellationError()
+            }
+            defer { group.cancelAll() }
+            guard let first = try await group.next() else {
+                throw CancellationError()
+            }
+            return first
         }
-        return snapshot
     }
 
 #if compiler(>=6.2)
@@ -106,16 +123,49 @@ struct TerminalPastePreparationWorkerClient: Sendable {
             JSONEncoder().encode(request)
         )
         try Task.checkCancellation()
-        guard response.status == 0 else {
+        return try decodeFastPathResponse(response)
+    }
+
+    private nonisolated func decodeFastPathResponse(
+        _ response: (status: Int32, payload: Data)
+    ) throws -> TerminalPastePreparationResult? {
+        switch response.status {
+        case 0:
+            guard let text = String(data: response.payload, encoding: .utf8) else {
+                throw TerminalPastePreparationWorkerError.invalidWorkerResponse
+            }
+            return .terminal(text.isEmpty ? .reject : .insertText(text))
+        case 1:
+            // Resident helper materialized direct clipboard image bytes as
+            // "<ext>\0<raw image bytes>" without re-execing the full app binary.
+            guard let pasteboardService,
+                  let separatorIndex = response.payload.firstIndex(of: 0),
+                  separatorIndex > response.payload.startIndex,
+                  separatorIndex <= response.payload.index(response.payload.startIndex, offsetBy: 16, limitedBy: response.payload.endIndex) ?? response.payload.endIndex,
+                  let fileExtension = String(
+                      data: response.payload[response.payload.startIndex..<separatorIndex],
+                      encoding: .utf8
+                  ),
+                  !fileExtension.isEmpty else {
+                throw TerminalPastePreparationWorkerError.invalidWorkerResponse
+            }
+            let imageStart = response.payload.index(after: separatorIndex)
+            let imageData = Data(response.payload[imageStart..<response.payload.endIndex])
+            guard let fileURL = pasteboardService.saveImageDataFileURL(
+                imageData,
+                fileExtension: fileExtension
+            ) else {
+                return .terminal(.reject)
+            }
+            return .terminal(.fileURLs([fileURL]))
+        case 2:
+            return .terminal(.rejectOversizedImage)
+        default:
             // Status 73 means the resident helper cannot safely answer this
-            // request (for example an image or faithful rich-text fallback).
-            // The caller must send it through the isolated full worker lane.
+            // request (for example Finder files, RTFD, or lossy non-ASCII rich
+            // text). The caller sends it through the isolated full worker lane.
             return nil
         }
-        guard let text = String(data: response.payload, encoding: .utf8) else {
-            throw TerminalPastePreparationWorkerError.invalidWorkerResponse
-        }
-        return .terminal(text.isEmpty ? .reject : .insertText(text))
     }
 
 #if compiler(>=6.2)
@@ -124,10 +174,11 @@ struct TerminalPastePreparationWorkerClient: Sendable {
     @Sendable
 #endif
     func prepare(
-        _ request: TerminalPastePreparationRequest
+        _ request: TerminalPastePreparationRequest,
+        skipFastPath: Bool = false
     ) async throws -> TerminalPastePreparationResult {
         try Task.checkCancellation()
-        var didProbePlainText = false
+        var didProbePlainText = skipFastPath
         // Native pastes and terminal-initiated reads both use the resident
         // helper first. The helper applies the request mode's flavor policy;
         // only native pastes may fall back to image/file preparation.
@@ -138,15 +189,13 @@ struct TerminalPastePreparationWorkerClient: Sendable {
         default:
             canUsePlainTextWorker = false
         }
-        if canUsePlainTextWorker,
+        if !skipFastPath,
+           canUsePlainTextWorker,
            let plainTextWorkerPool {
             let response = try await plainTextWorkerPool.request(JSONEncoder().encode(request))
             try Task.checkCancellation()
-            if response.status == 0 {
-                guard let text = String(data: response.payload, encoding: .utf8) else {
-                    throw TerminalPastePreparationWorkerError.invalidWorkerResponse
-                }
-                return .terminal(text.isEmpty ? .reject : .insertText(text))
+            if let fastResult = try decodeFastPathResponse(response) {
+                return fastResult
             }
             didProbePlainText = true
         }

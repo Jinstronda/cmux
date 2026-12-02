@@ -74,6 +74,22 @@ extension TerminalPasteboardService: TerminalImagePasteWriting {
             .map(\.path.terminalShellEscaped)
     }
 
+    /// Writes raw image bytes into an owned temporary file and returns its URL.
+    public func saveImageDataFileURL(_ data: Data, fileExtension: String) -> URL? {
+        guard !data.isEmpty, data.count <= Self.maxClipboardImageSize else { return nil }
+
+        let fileURL = temporaryImageFileURL(fileExtension: sanitizedImageFileExtension(fileExtension))
+        do {
+            try data.write(to: fileURL, options: .atomic)
+            try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        } catch {
+            try? fileManager.removeItem(at: fileURL)
+            return nil
+        }
+        registerOwnedTemporaryImageFile(fileURL)
+        return fileURL
+    }
+
     /// Writes raw image bytes forwarded from a remote client (e.g. an image
     /// pasted on the paired iOS app) to a temporary file and returns its
     /// shell-escaped path, ready to inject as terminal input exactly the way
@@ -83,17 +99,7 @@ extension TerminalPasteboardService: TerminalImagePasteWriting {
     /// cap, or cannot be written. The temp file is registered as owned so the
     /// usual cleanup paths reclaim it.
     public func saveImageData(_ data: Data, fileExtension: String) -> String? {
-        guard !data.isEmpty, data.count <= Self.maxClipboardImageSize else { return nil }
-
-        let fileURL = temporaryImageFileURL(fileExtension: sanitizedImageFileExtension(fileExtension))
-        do {
-            try data.write(to: fileURL)
-        } catch {
-            try? fileManager.removeItem(at: fileURL)
-            return nil
-        }
-        registerOwnedTemporaryImageFile(fileURL)
-        return fileURL.path.terminalShellEscaped
+        saveImageDataFileURL(data, fileExtension: fileExtension)?.path.terminalShellEscaped
     }
 }
 

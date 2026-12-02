@@ -155,6 +155,28 @@ public final class TerminalPasteboardService: Sendable {
 }
 
 extension TerminalPasteboardService: TerminalClipboardWriting {
+    /// Consumes an armed one-shot standard-clipboard write capture without
+    /// touching `NSPasteboard`. Returns `true` when the write was diverted.
+    public func captureIfArmed(
+        _ representations: [TerminalClipboardRepresentation],
+        to location: ghostty_clipboard_e
+    ) -> Bool {
+        guard !representations.isEmpty, location == GHOSTTY_CLIPBOARD_STANDARD else {
+            return false
+        }
+        var capture: ClipboardWriteCapture?
+        standardClipboardWriteCaptureLock.lock()
+        capture = standardClipboardWriteCapture
+        if capture != nil {
+            standardClipboardWriteCapture = nil
+        }
+        standardClipboardWriteCaptureLock.unlock()
+
+        guard let capture else { return false }
+        capture.capture(representations)
+        return true
+    }
+
     /// Publishes all textual representations as one pasteboard item, honoring
     /// an armed one-shot capture for the standard location.
     public func writeRepresentations(
@@ -163,19 +185,8 @@ extension TerminalPasteboardService: TerminalClipboardWriting {
     ) {
         guard !representations.isEmpty else { return }
 
-        if location == GHOSTTY_CLIPBOARD_STANDARD {
-            var capture: ClipboardWriteCapture?
-            standardClipboardWriteCaptureLock.lock()
-            capture = standardClipboardWriteCapture
-            if capture != nil {
-                standardClipboardWriteCapture = nil
-            }
-            standardClipboardWriteCaptureLock.unlock()
-
-            if let capture {
-                capture.capture(representations)
-                return
-            }
+        if captureIfArmed(representations, to: location) {
+            return
         }
 
         // An empty payload carries nothing to paste; writing it would only

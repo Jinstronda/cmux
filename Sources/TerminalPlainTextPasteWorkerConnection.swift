@@ -30,8 +30,23 @@ actor TerminalPlainTextPasteWorkerConnection {
             events.continuation.finish()
         }
         self.process = process
+        // Prevent unrelated concurrent child spawns from inheriting these pipe
+        // descriptors; otherwise Darwin.read never observes EOF if the worker
+        // exits or is killed. Foundation's Process dup2's stdin/stdout for this
+        // child, which clears FD_CLOEXEC on descriptors 0 and 1 in the worker.
+        Self.markCloseOnExec(input)
+        Self.markCloseOnExec(output)
         // A crashed reader must report EPIPE instead of terminating the app.
         _ = fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1)
+    }
+
+    private nonisolated static func markCloseOnExec(_ pipe: Pipe) {
+        for fd in [pipe.fileHandleForReading.fileDescriptor, pipe.fileHandleForWriting.fileDescriptor] where fd >= 0 {
+            let flags = fcntl(fd, F_GETFD)
+            if flags >= 0 {
+                _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC)
+            }
+        }
     }
 
     func start() throws {
@@ -70,8 +85,10 @@ actor TerminalPlainTextPasteWorkerConnection {
                 let header = try await Self.readExactly(5, from: descriptor)
                 let status = Int32(header[0])
                 let count = header.dropFirst().reduce(0) { ($0 << 8) | Int($1) }
-                guard (status == 0 || status == 73), count <= 16 * 1024 * 1024,
-                      status == 0 || count == 0 else {
+                let allowedPayloadStatus = (status == 0 || status == 1)
+                let allowedEmptyStatus = (status == 2 || status == 73) && count == 0
+                guard (allowedPayloadStatus || allowedEmptyStatus),
+                      count <= 16 * 1024 * 1024 else {
                     throw TerminalPastePreparationWorkerError.invalidWorkerResponse
                 }
                 let payload = try await Self.readExactly(count, from: descriptor)
@@ -88,30 +105,39 @@ actor TerminalPlainTextPasteWorkerConnection {
         }
     }
 
-    /// Blocking pipe reads run off the actor so cancellation can kill the peer.
+    /// Blocking pipe reads run on a GCD worker thread (not Swift's cooperative
+    /// pool) so stalled clipboard providers cannot starve Swift concurrency and
+    /// cancellation can SIGKILL the peer immediately.
     private nonisolated static func readExactly(
         _ count: Int,
         from descriptor: Int32
     ) async throws -> Data {
-        try await Task.detached(priority: .userInitiated) {
-            var result = Data(count: count)
-            try result.withUnsafeMutableBytes { bytes in
-                var offset = 0
-                while offset < count {
-                    let received = Darwin.read(
-                        descriptor,
-                        bytes.baseAddress!.advanced(by: offset),
-                        count - offset
-                    )
-                    if received < 0 && errno == EINTR { continue }
-                    guard received > 0 else {
-                        throw TerminalPastePreparationWorkerError.invalidWorkerResponse
+        if count == 0 { return Data() }
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                var result = Data(count: count)
+                do {
+                    try result.withUnsafeMutableBytes { bytes in
+                        var offset = 0
+                        while offset < count {
+                            let received = Darwin.read(
+                                descriptor,
+                                bytes.baseAddress!.advanced(by: offset),
+                                count - offset
+                            )
+                            if received < 0 && errno == EINTR { continue }
+                            guard received > 0 else {
+                                throw TerminalPastePreparationWorkerError.invalidWorkerResponse
+                            }
+                            offset += received
+                        }
                     }
-                    offset += received
+                    continuation.resume(returning: result)
+                } catch {
+                    continuation.resume(throwing: error)
                 }
             }
-            return result
-        }.value
+        }
     }
 
     private func cancel(requestID: UUID) {

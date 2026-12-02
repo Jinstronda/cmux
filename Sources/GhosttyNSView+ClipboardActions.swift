@@ -48,9 +48,39 @@ extension GhosttyNSView {
 
     /// Pastes the clipboard's plain text with its line breaks joined into one
     /// line, so a command that was copied with a break at every wrap point
-    /// reaches the shell whole. It goes through the same paste path as
-    /// `cmux paste` and never presses Return.
+    /// reaches the shell whole. Reads the clipboard off the main thread when
+    /// a paste preparation service is available so slow clipboard providers
+    /// cannot stall the UI.
     @IBAction func pasteAsOneLine(_ sender: Any?) {
+        guard prepareSurfaceForPaste(reason: "pasteAsOneLine.missingSurface"),
+              let pasteboard = GhosttyApp.terminalPasteboard.pasteboard(for: GHOSTTY_CLIPBOARD_STANDARD) else {
+            return
+        }
+        recordDirectAgentHibernationTerminalInput()
+        if let preparationService = imageTransferPreparation {
+            let expectedSurface = terminalSurface
+            let expectedGeneration = expectedSurface?.runtimeSurfaceGeneration
+            let request = TerminalPasteboardReadRequest(pasteboard: pasteboard)
+            Task { @MainActor [weak self, weak expectedSurface] in
+                let prepared = await preparationService.prepare(
+                    request: request,
+                    mode: .plainText
+                )
+                guard let self,
+                      let expectedSurface,
+                      self.terminalSurface === expectedSurface,
+                      expectedSurface.runtimeSurfaceGeneration == expectedGeneration,
+                      case .insertText(let text) = prepared else {
+                    return
+                }
+                let joined = TerminalPasteLineJoin(text).joined
+                guard !joined.isEmpty else { return }
+                if expectedSurface.sendTextResult(joined) {
+                    expectedSurface.didAcceptExplicitInput()
+                }
+            }
+            return
+        }
         guard let text = multiLineClipboardPlainText else { return }
         let joined = TerminalPasteLineJoin(text).joined
         guard !joined.isEmpty else { return }

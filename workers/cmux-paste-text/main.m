@@ -1,5 +1,6 @@
 #import <AppKit/AppKit.h>
 #import <Foundation/Foundation.h>
+#import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <dispatch/dispatch.h>
 #import <errno.h>
@@ -17,6 +18,9 @@ static NSString * const kResponseFilename = @"response.json";
 static NSString * const kPayloadFilename = @"text-payload.txt";
 static NSString * const kUTF8PlainTextType = @"public.utf8-plain-text";
 static const NSUInteger kMaximumTextByteCount = 16 * 1024 * 1024;
+static const NSUInteger kMaximumImageByteCount = 10 * 1024 * 1024;
+static const int kImagePayloadStatus = 1;
+static const int kOversizedImageStatus = 2;
 static const int kIneligibleStatus = 73;
 // Retained for this one-shot process. The parent owns reaping; neither source
 // closes stdin before process exit. Supervision must run while a provider blocks.
@@ -122,15 +126,159 @@ static BOOL isPlainTextType(NSString *typeIdentifier) {
     return type != nil && [type conformsToType:UTTypePlainText];
 }
 
-static BOOL hasDisallowedType(NSString *typeIdentifier) {
-    // RTFD may carry attachments even alongside plain text. Keep its existing
-    // rich-text/image selection policy in the full worker.
-    if ([typeIdentifier isEqualToString:NSPasteboardTypeFileURL] ||
-        [typeIdentifier isEqualToString:NSPasteboardTypeURL] ||
+static BOOL isFileOrPromisedURLType(NSString *typeIdentifier) {
+    return [typeIdentifier isEqualToString:NSPasteboardTypeFileURL] ||
         [typeIdentifier isEqualToString:@"NSFilenamesPboardType"] ||
-        [typeIdentifier isEqualToString:@"com.apple.pasteboard.promised-file-url"] ||
-        isImageType(typeIdentifier)) {
+        [typeIdentifier isEqualToString:@"com.apple.pasteboard.promised-file-url"];
+}
+
+static BOOL isTIFFTypeIdentifier(NSString *typeIdentifier) {
+    if ([typeIdentifier isEqualToString:NSPasteboardTypeTIFF]) {
         return YES;
+    }
+    UTType *type = [UTType typeWithIdentifier:typeIdentifier];
+    return type != nil && [type conformsToType:UTTypeTIFF];
+}
+
+// Single-pass ImageIO TIFF -> PNG conversion avoids AppKit's double/triple
+// NSImage -> tiffRepresentation -> NSBitmapImageRep transcode path.
+static NSData *transcodeToPNG(NSData *rawData) {
+    if (rawData.length == 0) {
+        return nil;
+    }
+    CGImageSourceRef source = CGImageSourceCreateWithData((__bridge CFDataRef)rawData, NULL);
+    if (source == NULL) {
+        return nil;
+    }
+    CGImageRef image = CGImageSourceCreateImageAtIndex(source, 0, NULL);
+    CFRelease(source);
+    if (image == NULL) {
+        return nil;
+    }
+    NSMutableData *pngData = [NSMutableData data];
+    CGImageDestinationRef destination = CGImageDestinationCreateWithData(
+        (__bridge CFMutableDataRef)pngData,
+        (__bridge CFStringRef)UTTypePNG.identifier,
+        1,
+        NULL
+    );
+    if (destination == NULL) {
+        CGImageRelease(image);
+        return nil;
+    }
+    CGImageDestinationAddImage(destination, image, NULL);
+    BOOL ok = CGImageDestinationFinalize(destination);
+    CFRelease(destination);
+    CGImageRelease(image);
+    return (ok && pngData.length > 0) ? pngData : nil;
+}
+
+static int prepareDirectImage(
+    NSPasteboard *pasteboard,
+    NSArray<NSPasteboardType> *types,
+    NSInteger expectedChangeCount,
+    NSData * __autoreleasing *payloadOut
+) {
+    NSData *imageBytes = nil;
+    NSString *fileExtension = nil;
+
+    if ([types containsObject:NSPasteboardTypePNG]) {
+        NSData *png = [pasteboard dataForType:NSPasteboardTypePNG];
+        if (png.length > 0) {
+            imageBytes = png;
+            fileExtension = @"png";
+        }
+    }
+
+    if (imageBytes == nil) {
+        NSPasteboardType tiffCandidate = nil;
+        for (NSPasteboardType type in types) {
+            if ([type isEqualToString:NSPasteboardTypePNG] || !isImageType(type)) {
+                continue;
+            }
+            if (isTIFFTypeIdentifier(type)) {
+                if (tiffCandidate == nil) {
+                    tiffCandidate = type;
+                }
+                continue;
+            }
+            UTType *utType = [UTType typeWithIdentifier:type];
+            NSString *ext = utType.preferredFilenameExtension;
+            if (ext.length == 0) {
+                continue;
+            }
+            NSData *raw = [pasteboard dataForType:type];
+            if (raw.length > 0) {
+                imageBytes = raw;
+                fileExtension = ext.lowercaseString;
+                break;
+            }
+        }
+        if (imageBytes == nil && tiffCandidate != nil) {
+            NSData *rawTiff = [pasteboard dataForType:tiffCandidate];
+            if (rawTiff.length > 0) {
+                NSData *png = transcodeToPNG(rawTiff);
+                if (png.length > 0) {
+                    imageBytes = png;
+                    fileExtension = @"png";
+                }
+            }
+        }
+    }
+
+    if (pasteboard.changeCount != expectedChangeCount) {
+        return 0;
+    }
+    if (imageBytes == nil || fileExtension.length == 0) {
+        return kIneligibleStatus;
+    }
+    if (imageBytes.length > kMaximumImageByteCount) {
+        return kOversizedImageStatus;
+    }
+    NSData *extData = [fileExtension dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:NO];
+    if (extData == nil || extData.length == 0 || extData.length > 16) {
+        return kIneligibleStatus;
+    }
+    NSMutableData *framed = [NSMutableData dataWithCapacity:extData.length + 1 + imageBytes.length];
+    [framed appendData:extData];
+    uint8_t zero = 0;
+    [framed appendBytes:&zero length:1];
+    [framed appendData:imageBytes];
+    *payloadOut = framed;
+    return kImagePayloadStatus;
+}
+
+// Fast ASCII check on rich-text companion bytes: if HTML/RTF contains no
+// non-ASCII bytes, HTML numeric entities (&#), or RTF unicode escapes (\u),
+// PasteboardTextFidelity can never prefer rich text over plain text (e.g.
+// code snippets containing Swift/JS `??` operators copied from an IDE/browser).
+static BOOL richTextMayContainNonASCII(NSPasteboard *pasteboard, NSArray<NSPasteboardType> *types) {
+    NSArray<NSPasteboardType> *richTypes = @[NSPasteboardTypeHTML, NSPasteboardTypeRTF];
+    for (NSPasteboardType type in richTypes) {
+        if (![types containsObject:type]) {
+            continue;
+        }
+        NSData *data = [pasteboard dataForType:type];
+        if (data.length == 0) {
+            continue;
+        }
+        if (data.length > 512 * 1024) {
+            return YES;
+        }
+        const uint8_t *bytes = (const uint8_t *)data.bytes;
+        BOOL isHTML = [type isEqualToString:NSPasteboardTypeHTML];
+        for (NSUInteger i = 0; i < data.length; i++) {
+            uint8_t b = bytes[i];
+            if (b >= 0x80) {
+                return YES;
+            }
+            if (isHTML && b == '&' && i + 1 < data.length && bytes[i + 1] == '#') {
+                return YES;
+            }
+            if (!isHTML && b == '\\' && i + 1 < data.length && (bytes[i + 1] == 'u' || bytes[i + 1] == '\'')) {
+                return YES;
+            }
+        }
     }
     return NO;
 }
@@ -158,7 +306,7 @@ static void writeResponse(NSString *workingDirectory, BOOL hasText) {
     }
 }
 
-static int preparePlainText(NSDictionary *request, NSData * __autoreleasing *payloadOut) {
+static int preparePlainText(NSDictionary *request, BOOL allowServerFastPaths, NSData * __autoreleasing *payloadOut) {
     NSDictionary *pasteboardRequest = [request isKindOfClass:NSDictionary.class] ? request[@"pasteboard"] : nil;
     NSString *pasteboardName = [pasteboardRequest isKindOfClass:NSDictionary.class] ? pasteboardRequest[@"pasteboardName"] : nil;
     NSNumber *expectedChangeCount = [pasteboardRequest isKindOfClass:NSDictionary.class] ? pasteboardRequest[@"changeCount"] : nil;
@@ -184,17 +332,68 @@ static int preparePlainText(NSDictionary *request, NSData * __autoreleasing *pay
 
     NSArray<NSPasteboardType> *types = pasteboard.types ?: @[];
     BOOL hasPlainText = NO;
-    // A terminal-initiated read must never promote an image or file flavor
-    // into a transfer; it only asks this resident reader for text.
+    BOOL hasImage = NO;
+    BOOL hasWebURL = NO;
+    BOOL hasRTFD = [types containsObject:NSPasteboardTypeRTFD];
     BOOL hasRichText = [types containsObject:NSPasteboardTypeHTML] ||
         [types containsObject:NSPasteboardTypeRTF] ||
-        [types containsObject:NSPasteboardTypeRTFD];
+        hasRTFD;
     for (NSPasteboardType type in types) {
-        if (isNativePaste && hasDisallowedType(type)) {
+        if (isNativePaste && isFileOrPromisedURLType(type)) {
             return kIneligibleStatus;
+        }
+        if ([type isEqualToString:NSPasteboardTypeURL]) {
+            hasWebURL = YES;
+        }
+        if (isImageType(type)) {
+            hasImage = YES;
         }
         hasPlainText = hasPlainText || isPlainTextType(type);
     }
+
+    // Direct clipboard image paste (screenshots, Copy Image) in server mode:
+    // materialize image bytes inside this warm helper without re-execing the
+    // 24 MB cmux binary. Mixed image+text/HTML stays on the full worker so
+    // HTML-vs-image fidelity rules remain exact.
+    if (isNativePaste && hasImage) {
+        if (allowServerFastPaths && !hasPlainText && !hasRichText && !hasRTFD) {
+            return prepareDirectImage(pasteboard, types, expectedChangeCount.integerValue, payloadOut);
+        }
+        return kIneligibleStatus;
+    }
+
+    // Match TerminalPasteboardService.stringContents for non-file web URLs
+    // without spawning the full app binary.
+    if (isNativePaste && hasWebURL && !hasRTFD) {
+        if (!allowServerFastPaths) {
+            return kIneligibleStatus;
+        }
+        NSArray *objects = [pasteboard readObjectsForClasses:@[NSURL.class] options:nil];
+        if (pasteboard.changeCount != expectedChangeCount.integerValue) {
+            return 0;
+        }
+        if (objects.count > 0) {
+            NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:objects.count];
+            for (id obj in objects) {
+                if (![obj isKindOfClass:NSURL.class]) {
+                    return kIneligibleStatus;
+                }
+                NSURL *url = (NSURL *)obj;
+                if (url.isFileURL || url.absoluteString.length == 0) {
+                    return kIneligibleStatus;
+                }
+                [parts addObject:url.absoluteString];
+            }
+            NSString *joined = [parts componentsJoinedByString:@" "];
+            NSData *payload = [joined dataUsingEncoding:NSUTF8StringEncoding allowLossyConversion:NO];
+            if (payload == nil || payload.length > kMaximumTextByteCount) {
+                return 74;
+            }
+            *payloadOut = payload;
+            return 0;
+        }
+    }
+
     if (!hasPlainText) {
         return isPlainTextRead ? 0 : kIneligibleStatus;
     }
@@ -226,16 +425,26 @@ static int preparePlainText(NSDictionary *request, NSData * __autoreleasing *pay
     }
 
     // Match PasteboardTextFidelity.shouldInspectRichTextForPlainTextLoss:
-    // the full worker can recover characters lost by the plain-text exporter.
-    // U+FFFD or a run of "?" marks lost characters; isolated "?" is content.
+    // U+FFFD always escalates to the full worker; a run of "??" only escalates
+    // when the rich-text companion can actually supply non-ASCII characters
+    // (avoiding a 24 MB binary re-exec on Swift/JS `??` code snippets).
     if (isNativePaste && hasRichText) {
+        BOOL hasReplacementChar = NO;
+        BOOL hasDoubleQuestion = NO;
         unichar previous = 0;
         for (NSUInteger index = 0; index < text.length; index++) {
             unichar character = [text characterAtIndex:index];
-            if (character == 0xFFFD || (character == '?' && previous == '?')) {
-                return kIneligibleStatus;
+            if (character == 0xFFFD) {
+                hasReplacementChar = YES;
+                break;
+            }
+            if (character == '?' && previous == '?') {
+                hasDoubleQuestion = YES;
             }
             previous = character;
+        }
+        if (hasReplacementChar || (hasDoubleQuestion && (hasRTFD || richTextMayContainNonASCII(pasteboard, types)))) {
+            return kIneligibleStatus;
         }
     }
 
@@ -258,7 +467,7 @@ static int runWorker(NSArray<NSString *> *arguments) {
     NSData *requestData = [NSData dataWithContentsOfFile:requestPath options:NSDataReadingMappedIfSafe error:nil];
     NSDictionary *request = requestData == nil ? nil : [NSJSONSerialization JSONObjectWithData:requestData options:0 error:nil];
     NSData *payload = nil;
-    int status = preparePlainText(request, &payload);
+    int status = preparePlainText(request, NO, &payload);
     if (status != 0) {
         return status;
     }
@@ -332,8 +541,9 @@ static int runServer(void) {
                 return 65;
             }
             NSData *payload = nil;
-            int status = preparePlainText(decoded, &payload);
-            if (status != 0 && status != kIneligibleStatus) {
+            int status = preparePlainText(decoded, YES, &payload);
+            if (status != 0 && status != kImagePayloadStatus &&
+                status != kOversizedImageStatus && status != kIneligibleStatus) {
                 return status;
             }
             // A status byte and network-order byte count precede UTF-8 data.

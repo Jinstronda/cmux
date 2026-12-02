@@ -54,6 +54,7 @@ extension GhosttyApp {
             of: Void.self,
             bufferingPolicy: .bufferingNewest(1)
         )
+        let overflowTaskCanceller = OSAllocatedUnfairLock<(@Sendable () -> Void)?>(initialState: nil)
         let preparationTask = Task {
             @MainActor [weak callbackContext, weak requestSurfaceView] in
             defer { pasteboardReadLease.finish() }
@@ -131,14 +132,21 @@ extension GhosttyApp {
                 inputAdmission: inputAdmission,
                 onOverflow: {
                     _ = operation.cancel()
+                    let cancelPreparationTask = overflowTaskCanceller.withLock { cancel in
+                        let fn = cancel
+                        cancel = nil
+                        return fn
+                    }
+                    cancelPreparationTask?()
+                    pasteboardReadLease.finish()
                     overflowCleanup()
                     completeClipboardRequestOnMain(with: "")
                 }
             )
 
-            defer { pasteboardReadLease.finish() }
             guard await pasteboardReadLease.waitUntilReady(),
                   !Task.isCancelled else {
+                completeClipboardRequestOnMain(with: "")
                 return
             }
 #if DEBUG
@@ -245,6 +253,13 @@ extension GhosttyApp {
                     fileURLs: fileURLs,
                     target: target
                 )
+                guard plan != .reject else {
+                    preparedContent.cleanupTransferredTemporaryFiles(
+                        using: terminalPasteboard
+                    )
+                    completeClipboardRequest(with: "")
+                    return
+                }
                 if case .pasteCloudImages = plan {
                     // The daemon pastes on the authenticated lease. Complete the
                     // Ghostty request empty so no Mac path enters manual I/O.
@@ -389,6 +404,9 @@ extension GhosttyApp {
                     )
                 }
             }
+        }
+        overflowTaskCanceller.withLock { cancel in
+            cancel = { preparationTask.cancel() }
         }
         let attached = callbackContext.attachRuntimeClipboardTask(
             preparationTask,

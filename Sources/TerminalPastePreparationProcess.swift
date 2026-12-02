@@ -22,16 +22,30 @@ actor TerminalPastePreparationProcess {
         process.arguments = arguments
         process.environment = environment
         let livenessPipe = Pipe()
+        Self.markCloseOnExec(livenessPipe)
         process.standardInput = livenessPipe
         // A worker that reports startup writes one byte to stdout once its
         // own code runs, then redirects stdout away from this pipe.
-        let readinessPipe = readinessSignal.map { _ in Pipe() }
+        let readinessPipe = readinessSignal.map { _ -> Pipe in
+            let pipe = Pipe()
+            Self.markCloseOnExec(pipe)
+            return pipe
+        }
         process.standardOutput = readinessPipe ?? FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         self.process = process
         self.livenessPipe = livenessPipe
         self.readinessPipe = readinessPipe
         self.readinessSignal = readinessSignal
+    }
+
+    private nonisolated static func markCloseOnExec(_ pipe: Pipe) {
+        for fd in [pipe.fileHandleForReading.fileDescriptor, pipe.fileHandleForWriting.fileDescriptor] where fd >= 0 {
+            let flags = fcntl(fd, F_GETFD)
+            if flags >= 0 {
+                _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC)
+            }
+        }
     }
 
     func run() async throws -> Int32 {

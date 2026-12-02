@@ -1,4 +1,5 @@
 internal import AppKit
+internal import ImageIO
 internal import UniformTypeIdentifiers
 
 extension TerminalPasteboardService {
@@ -13,6 +14,9 @@ extension TerminalPasteboardService {
                 let representations = imageRepresentations(in: item)
                 if !representations.isEmpty {
                     return representations
+                }
+                guard itemMayContainImage(item) else {
+                    return [(data: Data, fileExtension: String)]()
                 }
                 return pasteboardFallbackImageRepresentations(for: item)
             }
@@ -118,14 +122,42 @@ extension TerminalPasteboardService {
         return (data, fileExtension)
     }
 
+    private func isImagePasteboardType(_ type: NSPasteboard.PasteboardType) -> Bool {
+        if type == .png || type == .tiff { return true }
+        guard let utType = UTType(type.rawValue) else { return false }
+        return utType.conforms(to: .image)
+    }
+
+    private func itemMayContainImage(_ item: NSPasteboardItem) -> Bool {
+        item.types.contains { $0 == .rtfd || isImagePasteboardType($0) }
+    }
+
     private func isTIFFType(_ type: UTType) -> Bool {
         type == .tiff || type.conforms(to: .tiff)
     }
 
+    private func encodeCGImageAsPNG(_ cgImage: CGImage) -> Data? {
+        let output = NSMutableData()
+        guard let destination = CGImageDestinationCreateWithData(
+            output as CFMutableData,
+            UTType.png.identifier as CFString,
+            1,
+            nil
+        ) else { return nil }
+        CGImageDestinationAddImage(destination, cgImage, nil)
+        guard CGImageDestinationFinalize(destination) else { return nil }
+        return output as Data
+    }
+
     private func normalizedPNGRepresentation(from data: Data) -> (data: Data, fileExtension: String)? {
-        guard let image = NSImage(data: data),
-              let tiffData = image.tiffRepresentation,
-              let bitmap = NSBitmapImageRep(data: tiffData),
+        // Single-pass ImageIO decode + PNG encode avoids AppKit's double/triple
+        // NSImage -> tiffRepresentation -> NSBitmapImageRep transcoding.
+        if let source = CGImageSourceCreateWithData(data as CFData, nil),
+           let cgImage = CGImageSourceCreateImageAtIndex(source, 0, nil),
+           let pngData = encodeCGImageAsPNG(cgImage) {
+            return (pngData, "png")
+        }
+        guard let bitmap = NSBitmapImageRep(data: data),
               let pngData = bitmap.representation(using: .png, properties: [:]) else { return nil }
         return (pngData, "png")
     }
@@ -138,14 +170,30 @@ extension TerminalPasteboardService {
     private func directImageRepresentation(
         in pasteboard: NSPasteboard
     ) -> (data: Data, fileExtension: String)? {
-        if let pngData = pasteboard.data(forType: .png) {
+        let types = pasteboard.types ?? []
+        if types.contains(.png), let pngData = pasteboard.data(forType: .png) {
             return (pngData, "png")
         }
 
-        for type in pasteboard.types ?? [] {
-            guard type != .png,
-                  let imageData = pasteboard.data(forType: type),
-                  let representation = imageDataRepresentation(data: imageData, type: type) else { continue }
+        // Filter to image UTIs before reading bytes so non-image lazy flavors
+        // (HTML/RTF/PDF/app-private) are never materialized over pboard XPC,
+        // and prefer non-TIFF formats (JPEG/WebP/GIF/HEIC) before TIFF.
+        var tiffCandidate: NSPasteboard.PasteboardType?
+        for type in types where type != .png {
+            guard let utType = UTType(type.rawValue),
+                  utType.conforms(to: .image) else { continue }
+            if isTIFFType(utType) {
+                tiffCandidate = tiffCandidate ?? type
+                continue
+            }
+            if let imageData = pasteboard.data(forType: type),
+               let representation = imageDataRepresentation(data: imageData, type: type) {
+                return representation
+            }
+        }
+        if let tiffType = tiffCandidate,
+           let imageData = pasteboard.data(forType: tiffType),
+           let representation = imageDataRepresentation(data: imageData, type: tiffType) {
             return representation
         }
 
@@ -155,14 +203,27 @@ extension TerminalPasteboardService {
     private func directImageRepresentation(
         in item: NSPasteboardItem
     ) -> (data: Data, fileExtension: String)? {
-        if let pngData = item.data(forType: .png) {
+        let types = item.types
+        if types.contains(.png), let pngData = item.data(forType: .png) {
             return (pngData, "png")
         }
 
-        for type in item.types {
-            guard type != .png,
-                  let imageData = item.data(forType: type),
-                  let representation = imageDataRepresentation(data: imageData, type: type) else { continue }
+        var tiffCandidate: NSPasteboard.PasteboardType?
+        for type in types where type != .png {
+            guard let utType = UTType(type.rawValue),
+                  utType.conforms(to: .image) else { continue }
+            if isTIFFType(utType) {
+                tiffCandidate = tiffCandidate ?? type
+                continue
+            }
+            if let imageData = item.data(forType: type),
+               let representation = imageDataRepresentation(data: imageData, type: type) {
+                return representation
+            }
+        }
+        if let tiffType = tiffCandidate,
+           let imageData = item.data(forType: tiffType),
+           let representation = imageDataRepresentation(data: imageData, type: tiffType) {
             return representation
         }
 
@@ -186,7 +247,12 @@ extension TerminalPasteboardService {
         in pasteboard: NSPasteboard
     ) -> (data: Data, fileExtension: String)? {
         guard hasImageData(in: pasteboard),
-              let tiffData = NSImage(pasteboard: pasteboard)?.tiffRepresentation else { return nil }
+              let image = NSImage(pasteboard: pasteboard) else { return nil }
+        if let cgImage = image.cgImage(forProposedRect: nil, context: nil, hints: nil),
+           let pngData = encodeCGImageAsPNG(cgImage) {
+            return (pngData, "png")
+        }
+        guard let tiffData = image.tiffRepresentation else { return nil }
         return normalizedPNGRepresentation(from: tiffData)
     }
 

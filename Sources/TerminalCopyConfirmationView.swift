@@ -14,16 +14,25 @@ extension GhosttySurfaceScrollView {
         to location: ghostty_clipboard_e,
         from callbackContext: GhosttySurfaceCallbackContext
     ) {
-        GhosttyApp.terminalPasteboard.writeRepresentations(representations, to: location)
-        // Copy-on-select is the only write made inside a pointer dispatch,
-        // and AppKit delivers pointer events on the main thread.
-        guard location == GHOSTTY_CLIPBOARD_STANDARD,
-              // An all-empty write is dropped, so nothing was copied.
-              representations.contains(where: { !$0.string.isEmpty }),
-              callbackContext.hasPointerSelectionCopyIntent else { return }
-        MainActor.assumeIsolated {
-            (callbackContext.terminalSurface?.paneHost as? GhosttySurfaceScrollView)?
-                .showCopyConfirmation()
+        // Synchronous capture for Cmd+C soft-wrap formatting never touches
+        // NSPasteboard or NSAccessibility and must run inline.
+        if GhosttyApp.terminalPasteboard.captureIfArmed(representations, to: location) {
+            return
+        }
+        let shouldShowConfirmation = location == GHOSTTY_CLIPBOARD_STANDARD
+            && representations.contains(where: { !$0.string.isEmpty })
+            && callbackContext.hasPointerSelectionCopyIntent
+        // Ghostty invokes write_clipboard_cb while holding its non-recursive
+        // renderer_state.mutex. Dispatch pasteboard XPC and NSAccessibility
+        // announcements asynchronously so returning releases that mutex first
+        // and Accessibility observers (e.g. Raycast) cannot deadlock on re-entry.
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                GhosttyApp.terminalPasteboard.writeRepresentations(representations, to: location)
+                guard shouldShowConfirmation else { return }
+                (callbackContext.terminalSurface?.paneHost as? GhosttySurfaceScrollView)?
+                    .showCopyConfirmation()
+            }
         }
     }
 

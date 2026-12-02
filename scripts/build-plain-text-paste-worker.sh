@@ -25,6 +25,7 @@ xcrun --sdk macosx clang \
   "${arch_flags[@]+"${arch_flags[@]}"}" \
   -framework AppKit \
   -framework Foundation \
+  -framework ImageIO \
   -framework UniformTypeIdentifiers \
   "$source" \
   -o "$output"

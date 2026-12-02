@@ -311,7 +311,9 @@ class GhosttyApp {
                 .reexecingCurrentBinary(pasteboardService: pasteboardService)
             let preparationService = TerminalImageTransferPreparationService(
                 operation: { request in
-                    return try await client.prepare(request)
+                    // fastOperation already probed the resident plain-text/image
+                    // worker; skip re-probing it on fallback to the full worker.
+                    return try await client.prepare(request, skipFastPath: true)
                 },
                 cleanup: { result in
                     result.cleanupTransferredTemporaryFiles(
@@ -6392,30 +6394,107 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             return nil
         }
 
-        var flags: [Bool] = []
-        flags.reserveCapacity(Int(span))
-        var row = top
-        while row < bottom {
+        var flags = Array(repeating: false, count: Int(span))
+        var probeBudget = Self.maximumSoftWrapProbeCalls
+        guard populateSoftWrapFlags(
+            surface: surface,
+            baseTop: top,
+            rangeLow: top,
+            rangeHigh: bottom,
+            maxBytes: maxBytes,
+            knownSpanLineCount: TerminalSoftWrapCopy().physicalLineCount(in: spanText),
+            flags: &flags,
+            probeBudget: &probeBudget
+        ) else {
+            return nil
+        }
+        return flags
+    }
+
+    /// Divide-and-conquer soft-wrap detector: skips entire unwrapped subranges
+    /// in one FFI call instead of probing every row boundary linearly (up to
+    /// 513 mutex-locked calls on main thread).
+    private func populateSoftWrapFlags(
+        surface: ghostty_surface_t,
+        baseTop: UInt32,
+        rangeLow: UInt32,
+        rangeHigh: UInt32,
+        maxBytes: UInt,
+        knownSpanLineCount: Int?,
+        flags: inout [Bool],
+        probeBudget: inout Int
+    ) -> Bool {
+        guard rangeLow < rangeHigh else { return true }
+        if rangeHigh == rangeLow + 1 {
+            guard probeBudget >= 2 else { return false }
+            probeBudget -= 2
             guard let nextText = readScreenClipboardText(
                 surface: surface,
-                top: row + 1,
-                bottom: row + 1,
+                top: rangeHigh,
+                bottom: rangeHigh,
                 maxBytes: maxBytes
             ), let pair = readScreenClipboardText(
                 surface: surface,
-                top: row,
-                bottom: row + 1,
+                top: rangeLow,
+                bottom: rangeHigh,
                 maxBytes: maxBytes
-            ) else { return nil }
-            if nextText.isEmpty {
-                flags.append(false)
-            } else {
-                flags.append(!pair.contains("\n"))
-            }
-            row += 1
+            ) else { return false }
+            flags[Int(rangeLow - baseTop)] = !nextText.isEmpty && !pair.contains("\n")
+            return true
         }
-        flags.append(false)
-        return flags
+        let rowCount = Int(rangeHigh - rangeLow + 1)
+        let spanLines: Int
+        if let knownSpanLineCount {
+            spanLines = knownSpanLineCount
+        } else {
+            guard probeBudget > 0 else { return false }
+            probeBudget -= 1
+            guard let text = readScreenClipboardText(
+                surface: surface,
+                top: rangeLow,
+                bottom: rangeHigh,
+                maxBytes: maxBytes
+            ) else { return false }
+            spanLines = TerminalSoftWrapCopy().physicalLineCount(in: text)
+        }
+        if spanLines == rowCount {
+            return true
+        }
+        let mid = rangeLow + (rangeHigh - rangeLow) / 2
+        if !populateSoftWrapFlags(
+            surface: surface,
+            baseTop: baseTop,
+            rangeLow: rangeLow,
+            rangeHigh: mid,
+            maxBytes: maxBytes,
+            knownSpanLineCount: nil,
+            flags: &flags,
+            probeBudget: &probeBudget
+        ) {
+            return false
+        }
+        if !populateSoftWrapFlags(
+            surface: surface,
+            baseTop: baseTop,
+            rangeLow: mid,
+            rangeHigh: mid + 1,
+            maxBytes: maxBytes,
+            knownSpanLineCount: nil,
+            flags: &flags,
+            probeBudget: &probeBudget
+        ) {
+            return false
+        }
+        return populateSoftWrapFlags(
+            surface: surface,
+            baseTop: baseTop,
+            rangeLow: mid + 1,
+            rangeHigh: rangeHigh,
+            maxBytes: maxBytes,
+            knownSpanLineCount: nil,
+            flags: &flags,
+            probeBudget: &probeBudget
+        )
     }
 
     private func readScreenClipboardText(
@@ -6441,6 +6520,7 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
     }
 
     private static let maximumSoftWrapJoinRows = 256
+    private static let maximumSoftWrapProbeCalls = 64
 
     private func hasCopyableTerminalSelection(surface: ghostty_surface_t) -> Bool {
         ghostty_surface_has_selection(surface)
@@ -6906,12 +6986,14 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             // runtime's own copy binding can handle it. Copy with no
             // selection is a harmless no-op.
             return surface != nil
-        case #selector(paste(_:)):
-            return GhosttyApp.terminalPasteboard.hasString(for: GHOSTTY_CLIPBOARD_STANDARD)
-        case #selector(pasteAsPlainText(_:)):
-            return GhosttyApp.terminalPasteboard.hasString(for: GHOSTTY_CLIPBOARD_STANDARD)
-        case #selector(pasteAsOneLine(_:)):
-            return multiLineClipboardPlainText != nil
+        case #selector(paste(_:)),
+             #selector(pasteAsPlainText(_:)),
+             #selector(pasteAsOneLine(_:)):
+            // Never query NSPasteboard synchronously on the main thread during
+            // menu validation or Cmd+V dispatch: slow or lazy clipboard
+            // providers block AppKit on pboard XPC. An empty clipboard is a
+            // harmless no-op inside the async paste pipeline.
+            return surface != nil
         case #selector(splitHorizontally(_:)), #selector(splitVertically(_:)):
             return canSplitCurrentSurface()
         case #selector(beginPaneSwapSelection(_:)):
@@ -9853,14 +9935,14 @@ class GhosttyNSView: NSView, NSUserInterfaceValidations {
             keyEquivalent: ""
         )
         pasteItem.target = self
-        if multiLineClipboardPlainText != nil {
-            let pasteAsOneLineItem = menu.addItem(
-                withTitle: String(localized: "terminalContextMenu.pasteAsOneLine", defaultValue: "Paste as One Line"),
-                action: #selector(pasteAsOneLine(_:)),
-                keyEquivalent: ""
-            )
-            pasteAsOneLineItem.target = self
-        }
+        // Avoid synchronous main-thread NSPasteboard reads when building the
+        // context menu; pasteAsOneLine reads asynchronously on click.
+        let pasteAsOneLineItem = menu.addItem(
+            withTitle: String(localized: "terminalContextMenu.pasteAsOneLine", defaultValue: "Paste as One Line"),
+            action: #selector(pasteAsOneLine(_:)),
+            keyEquivalent: ""
+        )
+        pasteAsOneLineItem.target = self
         addRevealInFinderMenuItem(
             to: menu,
             surface: surface,

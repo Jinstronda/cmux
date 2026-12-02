@@ -268,6 +268,12 @@ struct TerminalCustomUploadRunner {
         guard pipe(&stdoutFDs) == 0, pipe(&stderrFDs) == 0 else {
             throw uploadError("Failed to create upload command pipes.")
         }
+        for fd in stdoutFDs + stderrFDs where fd >= 0 {
+            let flags = fcntl(fd, F_GETFD)
+            if flags >= 0 {
+                _ = fcntl(fd, F_SETFD, flags | FD_CLOEXEC)
+            }
+        }
         // Guard against a caller with closed stdio: a pipe fd equal to 0/1/2 would
         // collide with the dup2 targets below. Normal in-app fds are always >= 3.
         guard stdoutFDs.allSatisfy({ $0 > 2 }), stderrFDs.allSatisfy({ $0 > 2 }) else {
