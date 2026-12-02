@@ -56,6 +56,7 @@ jobs:
             ARCHS="arm64" \
             ONLY_ACTIVE_ARCH=NO \
             CODE_SIGNING_ALLOWED=NO \
+            COMPILER_INDEX_STORE_ENABLE=NO \
             SWIFT_COMPILATION_MODE=singlefile \
             DEBUG_INFORMATION_FORMAT=dwarf \
             build
@@ -65,6 +66,13 @@ jobs:
           set -euo pipefail
           APP="build-arm64/Build/Products/Release/cmux.app"
           test -d "$APP"
+          if [ -d "$APP/Contents/Resources/bin" ]; then
+            while IFS= read -r -d '' bin; do
+              if file -b "$bin" | grep -q 'Mach-O'; then
+                /usr/bin/codesign --force --sign - --timestamp=none "$bin"
+              fi
+            done < <(find "$APP/Contents/Resources/bin" -maxdepth 2 -type f -print0)
+          fi
           /usr/bin/codesign --force --deep --sign - --timestamp=none "$APP"
           /usr/bin/codesign --verify --deep --strict "$APP"
           ditto -c -k --sequesterRsrc --keepParent "$APP" cmux-classic-patched-arm64.zip
