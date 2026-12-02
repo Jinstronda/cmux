@@ -26,10 +26,16 @@ import Testing
         return (window, container, view)
     }
 
+    /// The followers a drag's start finds under `container` (the window's list, ``PaneResizeGestureFollowers``).
+    private func followers(_ window: NSWindow, under container: NSView) -> [any PaneResizeGestureFollowing] {
+        var examined = 0
+        return PaneResizeGestureFollowers.listed(in: window)?.followers(under: [container], examined: &examined) ?? []
+    }
+
     @Test func homeHearsADragOfItsPane() {
         let (window, container, view) = home()
         defer { window.close() }
-        let heard = container.paneResizeGestureFollowers().contains { $0 === view }
+        let heard = followers(window, under: container).contains { $0 === view }
         #expect(heard, "Home's pane content is not told a divider drag of its pane")
     }
 
@@ -37,7 +43,7 @@ import Testing
         let (window, container, view) = home()
         defer { window.close() }
         let host = view.transcript.controller.host
-        let followers = container.paneResizeGestureFollowers()
+        let followers = followers(window, under: container)
         for follower in followers { follower.paneResizeGestureDidChange(active: true) }
         let followedStart = host.paneLiveResize
         for follower in followers { follower.paneResizeGestureDidChange(active: false) }

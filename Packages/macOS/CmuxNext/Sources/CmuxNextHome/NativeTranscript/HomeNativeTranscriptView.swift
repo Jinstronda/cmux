@@ -600,9 +600,11 @@ public final class HomeNativeTranscriptView: NSView {
             || !(transcript.isEmpty && transcript.conversationSummary?.kind(me: me) == .chief)
     }
 
-    /// The typing hold gives back what it holds while the views are still in the old window.
+    /// The typing hold gives back what it holds while the views are still in the old window; a drag's start finds the
+    /// view in its new window's list (``PaneResizeGestureFollowers``).
     public override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
+        paneResizeGestureFollowerWillMove(toWindow: newWindow)
         cursorHold?.remove(self)
         cursorHold = nil
     }
