@@ -536,8 +536,10 @@ extension WindowManager {
             return changes
         }
         // A workspace that changed profile leaves no trace in membership; one moved in while Spaces is off is selected once its pin lands.
-        if registry.value == before, preferred.isEmpty {
-            let pinned = pinSelections.isEmpty ? [:] : landedPins()
+        // Its pin lands in whatever delta carries it, also one that changed the registry (a workspace filed or moved in the same
+        // pass): the transition's repair does not know the pin, so the landed pins get their own repair here.
+        let pinned = pinSelections.isEmpty ? [:] : landedPins()
+        if (registry.value == before && preferred.isEmpty) || !pinned.isEmpty {
             repairSelections(previous: [:], preferred: pinned, gesture: !pinned.isEmpty)
         }
         if let launch = launchWindowID, restored, registry.value.window(launch) != nil { launchWindowID = nil }
