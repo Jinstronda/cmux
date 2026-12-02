@@ -75,7 +75,7 @@ extension GhosttyNSView {
                 }
                 let joined = TerminalPasteLineJoin(text).joined
                 guard !joined.isEmpty else { return }
-                if expectedSurface.sendTextResult(joined) {
+                if expectedSurface.sendText(joined) {
                     expectedSurface.didAcceptExplicitInput()
                 }
             }
