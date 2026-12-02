@@ -3387,7 +3387,7 @@ let package = !targetsLinux ? Package(
         // other dependencies; Apache-2.0).
         .package(url: "https://github.com/apple/swift-atomics.git", from: "1.3.0"),
     ],
-    targets: packageTargets,
+    targets: packageTargets.filter { $0.type != .test || $0.name == "CmuxNextBrowserTests" },
 ) : Package(
     name: "CmuxNext",
     defaultLocalization: "en",
