@@ -1,3 +1,4 @@
+import os
 import CmuxNextAgentLanes
 import Foundation
 import AppKit
@@ -367,8 +368,10 @@ final class PaneController: SurfacePresenter, PresentablePane {
         if let selectNew { state?.selection.selectMade(selectNew, in: paneKey, inPlaceOf: stripModel.successors[StripTabID(selectNew)]?.rawValue, tabs: snapshot.items.map(\.id.rawValue), standIn: { daemon.store.creations.fate(ofStandIn: $0, in: pane) }) }
         // Members of a collapsed group are hidden (`hiddenTabs`): a closed selected tab's successor skips them while a shown tab survives (close-focus.md).
         let selected = state?.selection.resolve(pane: paneKey, tabs: snapshot.items.map(\.id.rawValue), defaultIndex: snapshot.defaultIndex, hidden: stripModel.hiddenTabs, groups: stripModel.tabGroups, replaced: stripModel.successors, closing: { daemon.store.closingTabIDs }, standIn: { daemon.store.creations.fate(ofStandIn: $0, in: pane) })
+        let diagOld = stripModel.selectedID?.rawValue
         setStripSelection(selected.map { StripTabID($0) })
         let selectedID = stripModel.selectedID
+        if diagOld != selectedID?.rawValue { os.Logger(subsystem: "com.cmuxterm.app.next", category: "cmdclick-diag").notice("DIAG apply selection \(diagOld ?? "-", privacy: .public) -> \(selectedID?.rawValue ?? "-", privacy: .public) selectNew=\(selectNew ?? "-", privacy: .public) default=\(String(describing: snapshot.defaultIndex), privacy: .public) stack=\(Thread.callStackSymbols.dropFirst().prefix(14).map { String($0.split(separator: " ", omittingEmptySubsequences: true).dropFirst(3).prefix(1).joined()) }.joined(separator: " < "), privacy: .public)") }
         sendTopologyIfChanged() // focus learns the selection before the show: the keyboard leaves the old tab first (showSelected)
         // A tab this window created shows now; a New Tab page with no view yet goes by the frame rule (decision 2026-11-16: no page for a tab no frame shows);
         // a close's neighbour presents; else the next frame shows it, coalescing transient selections (`pane_intents_after_apply`).

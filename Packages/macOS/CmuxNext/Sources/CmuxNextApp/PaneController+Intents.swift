@@ -62,6 +62,7 @@ extension PaneController {
     /// the focus coordinator, which selects and focuses (`applySelection`).
     /// An action run without view-change permission selects nothing.
     func select(_ id: StripTabID, source: FocusEvent.Source = .intent) {
+        os.Logger(subsystem: "com.cmuxterm.app.next", category: "cmdclick-diag").notice("DIAG select \(id.rawValue, privacy: .public) source=\(source.rawValue, privacy: .public) stack=\(Thread.callStackSymbols.dropFirst().prefix(14).map { String($0.split(separator: " ", omittingEmptySubsequences: true).dropFirst(3).prefix(1).joined()) }.joined(separator: " < "), privacy: .public)")
         drawIfOnScreen("select")
         // The record can list the tab a main-actor hop before this strip (the focus topology) does: else the select is dropped.
         if stripIsStale { syncStripFromStore() }
@@ -81,6 +82,7 @@ extension PaneController {
 
     /// Selects `id` and shows it; called by the focus applier, never moves focus.
     func applySelection(_ id: StripTabID) {
+        os.Logger(subsystem: "com.cmuxterm.app.next", category: "cmdclick-diag").notice("DIAG applySelection \(id.rawValue, privacy: .public) stack=\(Thread.callStackSymbols.dropFirst().prefix(14).map { String($0.split(separator: " ", omittingEmptySubsequences: true).dropFirst(3).prefix(1).joined()) }.joined(separator: " < "), privacy: .public)")
         guard stripModel.selectedID != id || currentTabKey != id.rawValue, let state else { return }
         DebugTabSwitch.mark(self, "focus")
         BenchSpans.measure("switch.select") {

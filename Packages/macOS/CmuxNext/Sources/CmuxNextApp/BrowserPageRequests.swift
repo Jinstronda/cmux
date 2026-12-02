@@ -1,3 +1,4 @@
+import os
 import AppKit
 import CmuxNextActions
 import CmuxNextAgentPane
@@ -142,6 +143,7 @@ final class BrowserPageRequests: BrowserTabDelegate {
     }
 
     func browserTab(_ page: any BrowserTab, didRequest intent: BrowserTabIntent) {
+        os.Logger(subsystem: "com.cmuxterm.app.next", category: "cmdclick-diag").notice("DIAG intent \(String(describing: intent), privacy: .public)")
         // A popup panel's page: the panel handles it (window.close closes
         // the panel), except links it opens in tabs (its opener's pane).
         if let services, services.popups.handle(page, intent) { return }
@@ -411,6 +413,7 @@ final class BrowserPageRequests: BrowserTabDelegate {
     private func open(url: URL?, adopting child: (any BrowserTab)?, engine: String, profile: String?, in pane: PaneModel,
                       opener: SurfaceID, background: Bool) {
         guard let services else { child?.close(); return }
+        os.Logger(subsystem: "com.cmuxterm.app.next", category: "cmdclick-diag").notice("DIAG open background=\(background) url=\(url?.absoluteString ?? "-", privacy: .public)")
         // `browser.enabled` off: no same-pane reuse (a cmux tab must not swallow a web link); the pane's opener routes it.
         let enabled = BrowserAvailability(enabled: services.cache.browserTabs.browserEnabled()).allows(url?.absoluteString)
         if enabled, !background, let url, reuseExistingTab(url, in: pane, engine: engine, profile: profile) { // a background tab is always new, as in Chrome
