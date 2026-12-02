@@ -429,6 +429,7 @@ final class CEFPaneHost {
         tab.reachedFirstRealPage(settled: true)
         tab.replayEarlyEvents()
         tab.inheritDelegates(from: opener)
+        runtime.logger.notice("DIAG adoptChromiumTab browser=\(browser) disposition=\(String(describing: disposition), privacy: .public) opener=\(opener?.browserID ?? -1)")
         opener?.emit(.adoptTab(tab, disposition))
     }
 

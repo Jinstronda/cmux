@@ -252,7 +252,9 @@ static void ForkObserver(void*, int event, int window_id, int browser_id, int a)
   // insertion that places it (CEFOrphanTabs.placeUnplaced).
   if (event == 0) {
     std::string features, url;
-    if (const int64_t created = TakeInsertedCreatedBy(browser_id, &features, &url)) {
+    const int64_t created = TakeInsertedCreatedBy(browser_id, &features, &url);
+    Emit(CMUX_SHIM_POPUP, browser_id, 0, 950, created, url);  // DIAG
+    if (created) {
       Emit(CMUX_SHIM_POPUP, browser_id, -1, window_id, created, url, features);
     }
   }

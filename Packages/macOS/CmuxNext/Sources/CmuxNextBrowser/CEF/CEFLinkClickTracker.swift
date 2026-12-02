@@ -1,4 +1,5 @@
 import AppKit
+import os
 import CmuxNextCompat
 
 /// The last mouse-up on a Chromium page, recorded by the app (the shim
@@ -120,6 +121,7 @@ final class CEFLinkClickTracker {
     }
 
     func record(_ event: NSEvent) {
+        if event.type != .keyDown { os.Logger(subsystem: "com.cmuxterm.app.next", category: "cmdclick-diag").notice("DIAG mouse type=\(event.type.rawValue) flags=\(event.modifierFlags.rawValue) window=\(event.window.map { String(describing: type(of: $0)) } ?? "nil", privacy: .public) key=\(event.window?.isKeyWindow ?? false) loc=\(event.locationInWindow.debugDescription, privacy: .public)") }
         // A key down's page is the one Chromium routes it to, told by the runtime as the key
         // reaches it (``recordKey(on:delivered:byPerson:)``, after this monitor). The key window's
         // middle is not it: in a split window the middle is another pane's page, which then got
