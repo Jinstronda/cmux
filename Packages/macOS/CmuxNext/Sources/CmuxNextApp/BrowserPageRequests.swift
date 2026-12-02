@@ -1,3 +1,4 @@
+import os
 import AppKit
 import CmuxNextActions
 import CmuxNextAgentPane
@@ -189,7 +190,9 @@ final class BrowserPageRequests: BrowserTabDelegate {
         case .adoptTab(let child, .newWindow): openInNewWorkspace(child.state.url, adopting: child, opener: page)
         case .openURL(let url, .linkPlacement): openOnRight(url: url, adopting: nil, engine: engine, profile: profile, from: pane, opener: openerTab.surface)
         case .adoptTab(let child, .linkPlacement): openOnRight(url: child.state.url, adopting: child, engine: engine, profile: profile, from: pane, opener: openerTab.surface)
+        case .openURL(let url, let disposition) where { os.Logger(subsystem: "com.cmuxterm.app.next", category: "cmdclick-diag").notice("DIAG openURL \(url.absoluteString, privacy: .public) \(String(describing: disposition), privacy: .public)"); return false }(): break
         case .openURL(let url, let disposition): open(url: url, adopting: nil, engine: engine, profile: profile, in: pane, opener: openerTab.surface, background: disposition == .backgroundTab)
+        case .adoptTab(_, let disposition) where { os.Logger(subsystem: "com.cmuxterm.app.next", category: "cmdclick-diag").notice("DIAG adoptTab \(String(describing: disposition), privacy: .public)"); return false }(): break
         case .adoptTab(let child, let disposition): open(url: child.state.url, adopting: child, engine: engine, profile: profile, in: pane, opener: openerTab.surface, background: disposition == .backgroundTab)
         case .close:
             services.registry.perform("closeTab", invocation: ActionInvocation(target: ActionTargetRef(kind: .tab, id: key)))

@@ -97,12 +97,15 @@ extension CEFRuntime {
         case .contextInitialized:
             logger.info("CEF context initialized")
         case .afterCreated(let browser, let request, let window, let created):
+            logger.notice("DIAG afterCreated browser=\(browser) request=\(request) window=\(window) opener=\(created.opener) disposition=\(created.disposition.rawValue) gesture=\(created.userGesture)")
             browserCreated(browser, request: request, window: window, created: created)
-        case .popup:
+        case .popup(let browser, let url, let disposition, let gesture):
+            logger.notice("DIAG popup browser=\(browser) disposition=\(disposition) gesture=\(gesture) url=\(url, privacy: .public)")
             // AFTER_CREATED of the popup's tab carries its URL, disposition
             // and gesture (the shim's pending popups).
             break
         case .linkTabCreatedBy(let browser, let created):
+            logger.notice("DIAG linkTabCreatedBy browser=\(browser) opener=\(created.opener) disposition=\(created.disposition.rawValue)")
             orphans.linkOpened(browser: browser, created: created)
         case .chromeCommand(let browser, let command):
             chromeWindowCommandBlocked(command, browser: browser)
@@ -277,7 +280,7 @@ extension CEFRuntime {
         if kind == .removed || kind == .activated, let tab = tabsByBrowser[browser] { tab.host.lifecycleTrace.record(tab.id, "chromium-tab-\(kind)") }
         switch kind {
         case .extensionActionsChanged, .inserted, .removed:
-            if kind == .inserted { orphans.placeUnplaced(browser: browser, window: window) }
+            if kind == .inserted { logger.notice("DIAG inserted browser=\(browser) window=\(window)"); orphans.placeUnplaced(browser: browser, window: window) }
             // Only a tab whose actions may have changed reads them, the shown one at once (#32912).
             extensionActionReads.tabEvent(kind, tab: tabsByBrowser[browser]) { hosts.values.filter { $0.owns(window: window) } }
             if kind == .extensionActionsChanged { extensionStores.refresh(window: window, browser: browser) }
