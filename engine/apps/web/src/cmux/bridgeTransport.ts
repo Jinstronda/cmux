@@ -21,8 +21,10 @@
  *     { type: "error",   id, message? }
  *     { type: "http",    id, status, headers, body?, bodyEncoding? }
  *     { type: "host",    id, ok, value?, message? }
- *     { type: "workspace", id?, folder, fromWorkspace, pending }  the answer; without an id, a change
- *                                       the host pushes (a prewarmed pane joined a workspace)
+ *     { type: "workspace", id?, folder, fromWorkspace, pending, route?, threadId? }  the answer; without
+ *                                       an id, a change the host pushes (a prewarmed pane joined a
+ *                                       workspace). `route` or `threadId`: the page or chat the pane
+ *                                       holds, which the page shows instead of landing anywhere
  *
  * `bodyEncoding: "base64"` marks a binary body (uploads, downloads); without it the body is text.
  *
@@ -93,6 +95,8 @@ export type BridgeIncoming =
       readonly folder: string;
       readonly fromWorkspace: boolean;
       readonly pending?: boolean;
+      readonly route?: string | null;
+      readonly threadId?: string | null;
     };
 
 interface MessageHandler {
@@ -163,6 +167,10 @@ export interface CmuxWorkspaceFolder {
    * (prewarmed: its folder comes as a push later), or it holds a chat or page the host opens.
    */
   readonly pending: boolean;
+  /** The client page the pane holds (`/usage`, `/settings/providers?...`): shown instead of a landing. */
+  readonly route: string | null;
+  /** The chat of this computer the pane holds: shown instead of a landing. */
+  readonly threadId: string | null;
 }
 
 const pendingWorkspace = new Map<string, (folder: CmuxWorkspaceFolder | null) => void>();
@@ -213,6 +221,8 @@ function receive(message: BridgeIncoming): void {
       folder: message.folder,
       fromWorkspace: message.fromWorkspace === true,
       pending: message.pending === true,
+      route: typeof message.route === "string" ? message.route : null,
+      threadId: typeof message.threadId === "string" ? message.threadId : null,
     };
     if (message.id === undefined) {
       for (const listener of workspaceListeners) listener(folder);

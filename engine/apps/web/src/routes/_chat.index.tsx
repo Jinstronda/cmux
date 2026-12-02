@@ -5,6 +5,7 @@ import { createFileRoute, useRouter } from "@tanstack/react-router";
 import { T, useGT } from "gt-react";
 import { useEffect, useEffectEvent, useRef, useState } from "react";
 
+import { cmuxHostHoldsTarget } from "../cmux/hostLink";
 import { CmuxWorkspaceLanding, usesCmuxWorkspaceLanding } from "../cmux/workspaceLanding";
 import { isElectron } from "../env";
 import { NoProjectsHero } from "../components/NoProjectsHero";
@@ -62,6 +63,8 @@ function IndexDraftLanding() {
     if (mostRecentProject === null || startedAttemptRef.current === attempt || !isStillOnIndex()) {
       return;
     }
+    // In a cmux pane that holds a page or a chat, that one shows (cmux/hostLink.ts).
+    if (cmuxHostHoldsTarget()) return;
     const projectRef = scopeProjectRef(mostRecentProject.environmentId, mostRecentProject.id);
     if (readProject(projectRef) === null) {
       return;

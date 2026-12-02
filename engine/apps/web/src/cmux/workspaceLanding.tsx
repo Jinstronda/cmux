@@ -10,8 +10,10 @@
  * new one) and a new thread draft there, in place of the index page. The engine's own project
  * picker stays reachable (command palette, Add project) for another folder.
  *
- * A pane that already holds a chat (a restored tab, a deep link) is `pending` too: the host opens
- * that chat (hostLink.ts), so the landing opens nothing.
+ * A pane that already holds a chat or a page (a restored tab, a deep link, Show Agent Stats' usage
+ * page, the providers page) names it in the host's answer (`route`, `threadId`): the landing shows
+ * that and opens nothing (hostLink.ts keeps it shown). A host target that came another way
+ * (hostLink's `navigate`, `openThread`) also stops the landing.
  *
  * A prewarmed pane loads before it has a workspace: the host says `pending`, and the landing waits
  * for the folder the host pushes when a workspace adopts the pane. A push that names another folder
@@ -28,6 +30,7 @@ import {
 } from "../composerDraftStore";
 import { useOpenLocalWorkspace } from "../hooks/useOpenLocalWorkspace";
 import { randomUUID } from "../lib/utils";
+import { cmuxHostHoldsTarget, showCmuxHostTarget } from "./hostLink";
 import {
   type CmuxWorkspaceFolder,
   isCmuxEngineBridgeAvailable,
@@ -60,6 +63,7 @@ function draftHasInput(pathname: string): boolean {
 function relandIfMoved(): void {
   const current = landed;
   if (current === null || pushedFolder === null || pushedFolder === current.folder) return;
+  if (cmuxHostHoldsTarget()) return;
   const pathname = current.router.state.location.pathname;
   if (pathname !== current.pathname || draftHasInput(pathname)) return;
   landed = null;
@@ -105,10 +109,14 @@ export function CmuxWorkspaceLanding({ fallback }: { readonly fallback: ReactNod
     followFolderChanges();
     let live = true;
     const unsubscribe = onCmuxWorkspaceFolderChange((pushed) => {
-      if (live) setFolder(pushed);
+      if (!live) return;
+      // The pane's chat or page wins over a landing (a prewarmed pane adopted for a seeded tab).
+      if (showCmuxHostTarget(pushed)) return;
+      setFolder(pushed);
     });
     void requestCmuxWorkspaceFolder().then((answer) => {
       if (!live) return;
+      if (answer !== null && showCmuxHostTarget(answer)) return;
       // The answer is the host's current folder: an earlier push is no reason to move again.
       pushedFolder = null;
       setFolder((current) => (current === undefined || current?.pending ? answer : current));
@@ -141,7 +149,7 @@ export function CmuxWorkspaceLanding({ fallback }: { readonly fallback: ReactNod
   // oxlint-disable-next-line cmux-engine/no-unreasoned-state-sync -- opens the folder's project and a draft once the folder and the local server are ready, while still on the index
   useEffect(() => {
     if (startedRef.current || folder === undefined || folder === null || folder.pending) return;
-    if (!openLocalWorkspace.ready || !isStillOnIndex()) return;
+    if (!openLocalWorkspace.ready || !isStillOnIndex() || cmuxHostHoldsTarget()) return;
     startedRef.current = true;
     void land(folder.folder).then(
       (opened) => {
@@ -161,6 +169,7 @@ export function CmuxWorkspaceLanding({ fallback }: { readonly fallback: ReactNod
     return () => clearTimeout(timer);
   }, [folder, openLocalWorkspace.ready]);
 
-  // No folder from the host (an older host, or no answer): the engine's own landing.
-  return failed || folder === null ? fallback : null;
+  // No folder from the host (an older host, or no answer): the engine's own landing, unless the
+  // host asked for a page or a chat (that one shows).
+  return (failed || folder === null) && !cmuxHostHoldsTarget() ? fallback : null;
 }

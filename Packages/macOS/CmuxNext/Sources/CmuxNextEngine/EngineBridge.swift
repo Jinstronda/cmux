@@ -16,7 +16,8 @@ nonisolated private let logger = Logger(subsystem: "com.cmuxterm.app.next", cate
 ///   `{type:"workspace", id}` (the folder a new chat in this pane opens in, ``workspaceFolder``)
 /// - host to page: `{type:"open", id}`, `{type:"message", id, data}`, `{type:"close", id, code, reason}`,
 ///   `{type:"error", id, message?}`, `{type:"http", id, status, headers, body?, bodyEncoding?}`,
-///   `{type:"workspace", id?, folder, fromWorkspace, pending}` (the answer; without an id, a change the host pushes)
+///   `{type:"workspace", id?, folder, fromWorkspace, pending, route?, threadId?}` (the answer; without an id, a change
+///   the host pushes; `route`/`threadId`: the page or chat the pane holds, which the page shows instead of a landing)
 ///
 /// Only the main frame of the engine page (``pageScheme``://``pageHost``) is served. Paths are
 /// relative to the engine (`/ws?...`, `/api/...`); bodies, sockets and frames have caps. The
@@ -82,6 +83,9 @@ public final class EngineBridge: NSObject, WKScriptMessageHandler {
     /// prewarmed pane: the page waits for ``workspaceFolderChanged()``), or the pane already holds a
     /// chat or page that the host opens.
     public var workspacePending: (@MainActor () -> Bool)?
+    /// The page (`route`) or chat (`thread`) the pane holds: the page shows it instead of landing
+    /// on a new chat, however it boots (``AgentPaneEngineLink``).
+    public var workspaceTarget: (@MainActor () -> (route: String?, thread: String?))?
 
     public init(source: any EngineConnectionSource, limits: Limits = Limits()) {
         self.source = source
@@ -177,6 +181,8 @@ public final class EngineBridge: NSObject, WKScriptMessageHandler {
         let (folder, fromWorkspace) = currentWorkspaceFolder()
         var message: [String: Any] = ["type": "workspace", "folder": folder, "fromWorkspace": fromWorkspace,
                                       "pending": workspacePending?() == true]
+        let target = workspaceTarget?()
+        if let thread = target?.thread { message["threadId"] = thread } else if let route = target?.route { message["route"] = route }
         if let id { message["id"] = id }
         return message
     }
