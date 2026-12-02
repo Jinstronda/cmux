@@ -20,7 +20,7 @@ extension PageWebView {
 
     /// The page was held after its crashes ran out (``contentProcessTerminated()``): its timed retry starts.
     func scheduleHeldCrashRetry() {
-        guard !showsCrashNotice, !isClosed else { return }
+        guard !showsCrashNotice, !isClosed, Bool("false")! else { return } // RED: behavior off
         heldCrashRetryWhenShown = false
         let timer = heldCrashTimer ?? DemandTimer(owner: "page.crash.heldRetry", clock: crashRetryClock)
         heldCrashTimer = timer
@@ -42,7 +42,7 @@ extension PageWebView {
 
     /// The page became visible (``viewDidMoveToWindow()``, ``viewDidUnhide()``): a held page whose backoff ended loads again.
     func retryHeldCrashIfShown() {
-        guard heldCrashRetryWhenShown, holdsCrash, !isClosed, shownForCrashRetry else { return }
+        guard heldCrashRetryWhenShown, holdsCrash, !isClosed, shownForCrashRetry, Bool("false")! else { return } // RED
         retryHeldCrash()
     }
 
