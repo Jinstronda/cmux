@@ -14,6 +14,11 @@ extension CEFTab: BrowserUserClosing {
         // A page not created yet, or whose renderer ended, has no handler to run. A tab whose flow handed back to the
         // app closes as the flow's end, not as a person's close (``closeAfterHandoff()``).
         guard !isClosed, !handedOff, let browserID, let shim = runtime.shim, state.processExit == nil else { return false }
+        // A tab with no real page yet (a popup still loading its first page, or on its initial about:blank) has no
+        // beforeunload to run, and the first page's commit dropped a TryCloseBrowser asked before it: the closed tab
+        // stayed and took its pane back (Lawrence's 2026-12-01 Gmail popout, closed 0.17 s after it opened). It closes
+        // at once, as Chrome closes a loading tab (``CEFLoadingTabCloseTests``).
+        guard hasPageThatMayAsk else { return false }
         // A second close while the page asks: the question stays, and so does the tab.
         if asksBeforeUnload { return true }
         return shim.tryClose(browserID) == 0
@@ -43,6 +48,13 @@ extension CEFTab: BrowserUserClosing {
     /// it goes away; the shim already forgot its token, so the answer is ignored.
     func beforeUnloadDismissed() {
         for prompt in pendingPrompts where prompt.kind.isBeforeUnload { prompt.respond(.cancel) }
+    }
+
+    /// Whether a page committed that could run a beforeunload: not before the first commit, nor on the initial
+    /// about:blank a `window.open` popup starts on, nor on the New Tab page.
+    var hasPageThatMayAsk: Bool {
+        guard let committedURL, committedURL.scheme?.lowercased() != "about" else { return false }
+        return PageBackground.isRealPage(committedURL)
     }
 
     /// The page's beforeunload question shows now.
