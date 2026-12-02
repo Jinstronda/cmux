@@ -386,11 +386,11 @@ final class BrowserPageRequests: BrowserTabDelegate {
         services.popups.open(child, request: request, from: window, openerKey: openerKey)
     }
 
-    /// A Cmd-click (`browser.links.cmdClick`: `linkPlacement`): the same placement as every other
-    /// link the person opens (``LinkOpener``, `layout.linkPlacement`): the pane right of the page's
-    /// pane, else a new split there; the page keeps showing. The opener's engine and browser profile
-    /// carry over, and an engine-made child page is adopted there (`window.opener` kept). With its
-    /// pane off screen it opens as a background tab next to the opener, as before.
+    /// A click mapped to `linkPlacement` (`browser.links.*`): where every link goes (``LinkOpener``,
+    /// `layout.linkPlacement`), the pane right of the page's pane, else a new split there. The page keeps
+    /// showing: kept in its own pane (Same Pane, a page already the side pane) it is a background tab after
+    /// the opener, as in Chrome (user 2026-12-01). The opener's engine and browser profile carry over, an
+    /// engine-made child page is adopted (`window.opener` kept); with the pane off screen, a background tab.
     private func openOnRight(url: URL?, adopting child: (any BrowserTab)?, engine: String, profile: String?, from pane: PaneModel,
                              opener: SurfaceID) {
         guard let services, let source = services.paneController(for: pane) else {
@@ -400,7 +400,7 @@ final class BrowserPageRequests: BrowserTabDelegate {
         services.linkOpener.open(from: source, kind: .browser) { target, placed in
             if target === source, placed == nil {
                 self.open(url: url, adopting: child, engine: engine, profile: profile, in: pane,
-                          opener: opener, background: false)
+                          opener: opener, background: true)
                 return true
             }
             return target.newBrowserTab(url: url, inherited: engine, adopting: child, background: placed != nil, profile: profile,
