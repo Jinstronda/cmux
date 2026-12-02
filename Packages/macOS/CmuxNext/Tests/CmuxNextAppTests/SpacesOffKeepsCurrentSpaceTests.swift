@@ -63,8 +63,10 @@ struct SpacesOffKeepsCurrentSpaceTests {
         #expect(fixture.state.profileID == Fixture.work, "a move swapped this window's sidebar")
         // The pin lands (the fixture's daemon has no connection: its reply is applied here): k4 shows in Work and is selected.
         fixture.store.apply(snapshot: Fixture.tree(pinned: ["k4": Fixture.work]))
+        print("DIAG reg-before-k4 \(windows.registry.value)")
         print("DIAG after-apply-k4 pinSel=\(windows.pinSelections) pinned=\(fixture.store.personal.pinnedRooms) pins=\(fixture.store.personal.pins.count) sel=\(fixture.state.workspaceID ?? "nil") prof=\(fixture.state.profileID.rawValue) members=\(windows.registry.value.window(fixture.state.id)?.workspaceIDs ?? []) vis=\(WindowProfiles.visible(["k4"], profile: Fixture.work, machines: fixture.services.machines)) owner=\(windows.registry.value.owner(of: "k4") ?? "nil") win=\(fixture.state.id) loaded=\(fixture.store.personal.isLoaded) shown=\(windows.spacesShown)")
         windows.reconcileMembership()
+        print("DIAG reg-after-k4 \(windows.registry.value)")
         print("DIAG after-reconcile-k4 pinSel=\(windows.pinSelections) pinned=\(fixture.store.personal.pinnedRooms) pins=\(fixture.store.personal.pins.count) sel=\(fixture.state.workspaceID ?? "nil") prof=\(fixture.state.profileID.rawValue) members=\(windows.registry.value.window(fixture.state.id)?.workspaceIDs ?? []) vis=\(WindowProfiles.visible(["k4"], profile: Fixture.work, machines: fixture.services.machines)) owner=\(windows.registry.value.owner(of: "k4") ?? "nil") win=\(fixture.state.id) loaded=\(fixture.store.personal.isLoaded) shown=\(windows.spacesShown)")
         print("DIAG landed-k4=\(windows.landedPins()) after=\(windows.pinSelections)")
         #expect(fixture.shown == ["k2", "k3", "k4"])
@@ -87,8 +89,10 @@ struct SpacesOffKeepsCurrentSpaceTests {
         // Another pick before the pin lands: it stays when the pin lands, and k1 joins the view.
         windows.select("k2", in: fixture.state)
         fixture.store.apply(snapshot: Fixture.tree(pinned: ["k1": Fixture.work]))
+        print("DIAG reg-before-k1 \(windows.registry.value)")
         print("DIAG after-apply-k1 pinSel=\(windows.pinSelections) pinned=\(fixture.store.personal.pinnedRooms) pins=\(fixture.store.personal.pins.count) sel=\(fixture.state.workspaceID ?? "nil") prof=\(fixture.state.profileID.rawValue) members=\(windows.registry.value.window(fixture.state.id)?.workspaceIDs ?? []) vis=\(WindowProfiles.visible(["k1"], profile: Fixture.work, machines: fixture.services.machines)) owner=\(windows.registry.value.owner(of: "k1") ?? "nil") win=\(fixture.state.id) loaded=\(fixture.store.personal.isLoaded) shown=\(windows.spacesShown)")
         windows.reconcileMembership()
+        print("DIAG reg-after-k1 \(windows.registry.value)")
         print("DIAG after-reconcile-k1 pinSel=\(windows.pinSelections) pinned=\(fixture.store.personal.pinnedRooms) pins=\(fixture.store.personal.pins.count) sel=\(fixture.state.workspaceID ?? "nil") prof=\(fixture.state.profileID.rawValue) members=\(windows.registry.value.window(fixture.state.id)?.workspaceIDs ?? []) vis=\(WindowProfiles.visible(["k1"], profile: Fixture.work, machines: fixture.services.machines)) owner=\(windows.registry.value.owner(of: "k1") ?? "nil") win=\(fixture.state.id) loaded=\(fixture.store.personal.isLoaded) shown=\(windows.spacesShown)")
         print("DIAG landed-k1=\(windows.landedPins()) after=\(windows.pinSelections)")
         #expect(fixture.state.profileID == Fixture.work)
