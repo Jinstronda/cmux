@@ -158,7 +158,7 @@ nonisolated enum CEFShimEvent: Equatable, Sendable {
         case 16:
             self = .tab(CEFForkTabEvent(rawValue: request) ?? .unknown, browser: browser,
                         window: Int32(truncatingIfNeeded: a), value: Int(b))
-        case 17: self = .popup(browser: browser, url: s1, disposition: Int(a), userGesture: b & 1 != 0)
+        case 17: self = .popup(browser: browser, url: s1 + " b=\(b) request=\(request)", disposition: Int(a), userGesture: b & 1 != 0) // DIAG
         case 18: self = .reply(browser: browser, id: request, value: a, json: s1)
         case 19: self = .contextMenu(browser: browser, token: request, x: Int(a), y: Int(b), itemsJSON: s1, paramsJSON: s2)
         case 20: self = .devToolsWillOpen(browser: browser)

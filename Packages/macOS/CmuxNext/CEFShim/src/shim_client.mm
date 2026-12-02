@@ -532,6 +532,11 @@ class Client : public CefClient,
     int window = fork_api().tab_window_id ? fork_api().tab_window_id(id) : 0;
     std::string features;
     std::string popup_url;
+    {  // DIAG
+      std::string visible;
+      if (CefRefPtr<CefNavigationEntry> entry = browser->GetHost()->GetVisibleNavigationEntry()) visible = entry->GetURL().ToString();
+      Emit(CMUX_SHIM_POPUP, id, request, 900, browser->GetHost()->GetOpenerIdentifier(), "visible=" + visible);
+    }
     int64_t popup = request == 0 ? TakePopup(browser, &features, &popup_url) : 0;
     Emit(CMUX_SHIM_AFTER_CREATED, id, request, window, popup, features, popup_url);
   }
@@ -566,6 +571,7 @@ class Client : public CefClient,
   // Chromium goes on as it decides.
   bool OnOpenURLFromTab(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame>, const CefString& target_url,
                         WindowOpenDisposition target_disposition, bool user_gesture) override {
+    Emit(CMUX_SHIM_POPUP, browser->GetIdentifier(), 0, 800 + target_disposition, user_gesture ? 1 : 0, target_url.ToString());  // DIAG
     if (target_disposition == CEF_WOD_NEW_BACKGROUND_TAB || target_disposition == CEF_WOD_NEW_FOREGROUND_TAB) {
       RememberLinkOpen(browser->GetIdentifier(), target_url.ToString(), target_disposition, user_gesture);
     }

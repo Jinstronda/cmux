@@ -66,7 +66,9 @@ extension CEFRuntime {
     /// window request recorded for it, else `fallback` with the popup
     /// features Chromium reported at creation.
     func takePlacement(window: Int32, fallback: BrowserNewTabDisposition, created: CEFCreatedBy = .none) -> CEFPlacement {
-        guard var placement = placements.take(window: window) else {
+        let diag = placements.take(window: window) // DIAG
+        logger.notice("DIAG takePlacement window=\(window) fallback=\(String(describing: fallback), privacy: .public) recorded=\(String(describing: diag?.disposition), privacy: .public)")
+        guard var placement = diag else {
             return CEFPlacement(disposition: fallback, bounds: created.features)
         }
         placement.bounds = CEFPlacement.resolvedBounds(request: placement.bounds, created: created.features)

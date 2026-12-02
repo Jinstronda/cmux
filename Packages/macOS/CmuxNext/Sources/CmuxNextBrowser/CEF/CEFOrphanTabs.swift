@@ -38,6 +38,7 @@ final class CEFOrphanTabs {
         // A popup window's tab may already belong to its popup host (fork API 11).
         guard !ledger.isClosed(browser), runtime.tabsByBrowser[browser] == nil else { return }
         guard let disposition = linkDisposition(browser: browser, created: created) else { return }
+        runtime.logger.notice("DIAG adopt browser=\(browser) window=\(window) disposition=\(String(describing: disposition), privacy: .public) hosts=\(self.runtime.hosts.values.contains { $0.owns(window: window) }) fork=\(self.runtime.forkAPIVersion)")
         earlyEvents[browser] = []
         if let host = runtime.hosts.values.first(where: { $0.owns(window: window) }) {
             let placement = runtime.takePlacement(window: window, fallback: disposition, created: created)

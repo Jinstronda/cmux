@@ -97,8 +97,10 @@ extension CEFRuntime {
         case .contextInitialized:
             logger.info("CEF context initialized")
         case .afterCreated(let browser, let request, let window, let created):
+            logger.notice("DIAG afterCreated browser=\(browser) request=\(request) window=\(window) opener=\(created.opener) disposition=\(created.disposition.rawValue) gesture=\(created.userGesture) url=\(created.url ?? "-", privacy: .public)")
             browserCreated(browser, request: request, window: window, created: created)
-        case .popup:
+        case .popup(let browser, let url, let disposition, let gesture):
+            logger.notice("DIAG popup browser=\(browser) disposition=\(disposition) gesture=\(gesture) url=\(url, privacy: .public)")
             // AFTER_CREATED of the popup's tab carries its URL, disposition
             // and gesture (the shim's pending popups).
             break
