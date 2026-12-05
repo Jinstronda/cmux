@@ -759,7 +759,7 @@ import Testing
             environment: [:],
             launchCommand: AgentLaunchCommand(
                 executablePath: executable,
-                arguments: [executable, "--sandbox", "danger-full-access"]
+                arguments: [executable, "--model", "gemini-4-neon-xhigh"]
             ),
             preparedArguments: nil,
             observedPermissionMode: nil
@@ -776,7 +776,7 @@ import Testing
 
         #expect(invocation.arguments == [
             "/shim/agy", "--conversation", conversationID,
-            "--sandbox", "danger-full-access",
+            "--model", "gemini-4-neon-xhigh",
         ])
         #expect(invocation.environment["CMUX_CUSTOM_ANTIGRAVITY_PATH"] == executable)
         #expect(invocation.environment["CMUX_AGENT_RESTORE_LAUNCH"] == "antigravity:\(conversationID)")
@@ -794,7 +794,7 @@ import Testing
             environment: [:],
             launchCommand: AgentLaunchCommand(
                 executablePath: executable,
-                arguments: [executable, "--sandbox", "danger-full-access"]
+                arguments: [executable, "--model", "gemini-4-neon-xhigh"]
             ),
             preparedArguments: nil,
             observedPermissionMode: nil
@@ -811,7 +811,7 @@ import Testing
 
         #expect(invocation.arguments == [
             "/shim/agy", "--conversation", conversationID,
-            "--sandbox", "danger-full-access",
+            "--model", "gemini-4-neon-xhigh",
         ])
         #expect(invocation.environment["CMUX_CUSTOM_ANTIGRAVITY_PATH"] == executable)
         #expect(invocation.environment["CMUX_AGENT_RESTORE_LAUNCH"] == "antigravity:\(conversationID)")

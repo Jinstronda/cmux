@@ -316,8 +316,8 @@ struct AgentLaunchSanitizerTests {
                     "agy",
                     "--conversation",
                     "old-conversation",
-                    "--sandbox",
-                    "danger-full-access",
+                    "--model",
+                    "gemini-4-neon-xhigh",
                     "--add-dir",
                     "/tmp/extra repo",
                     "initial prompt should not replay",
@@ -326,8 +326,8 @@ struct AgentLaunchSanitizerTests {
                 fallbackKind: "antigravity"
             ) == [
                 "agy",
-                "--sandbox",
-                "danger-full-access",
+                "--model",
+                "gemini-4-neon-xhigh",
                 "--add-dir",
                 "/tmp/extra repo",
             ]
@@ -341,24 +341,24 @@ struct AgentLaunchSanitizerTests {
         )
         #expect(
             AgentLaunchSanitizer.sanitizedLaunchArguments(
-                ["agy", "--conversation", "--sandbox", "danger-full-access"],
+                ["agy", "--conversation", "--model", "gemini-4-neon-xhigh"],
                 launcher: "antigravity",
                 fallbackKind: "antigravity"
             ) == ["agy"]
         )
         #expect(
             AgentLaunchSanitizer.sanitizedLaunchArguments(
-                ["agy", "--continue", "old-conversation", "--sandbox", "danger-full-access"],
+                ["agy", "--continue", "old-conversation", "--model", "gemini-4-neon-xhigh"],
                 launcher: "antigravity",
                 fallbackKind: "antigravity"
-            ) == ["agy", "--sandbox", "danger-full-access"]
+            ) == ["agy", "--model", "gemini-4-neon-xhigh"]
         )
         #expect(
             AgentLaunchSanitizer.sanitizedLaunchArguments(
-                ["agy", "-c", "--sandbox", "danger-full-access"],
+                ["agy", "-c", "--model", "gemini-4-neon-xhigh"],
                 launcher: "antigravity",
                 fallbackKind: "antigravity"
-            ) == ["agy", "--sandbox", "danger-full-access"]
+            ) == ["agy", "--model", "gemini-4-neon-xhigh"]
         )
     }
 
@@ -446,16 +446,16 @@ struct AgentLaunchSanitizerTests {
                         "agy",
                         promptOption,
                         "models",
-                        "--sandbox",
-                        "danger-full-access",
+                        "--model",
+                        "gemini-4-neon-xhigh",
                         "initial prompt should not replay",
                     ],
                     launcher: "antigravity",
                     fallbackKind: "antigravity"
                 ) == [
                     "agy",
-                    "--sandbox",
-                    "danger-full-access",
+                    "--model",
+                    "gemini-4-neon-xhigh",
                 ]
             )
         }

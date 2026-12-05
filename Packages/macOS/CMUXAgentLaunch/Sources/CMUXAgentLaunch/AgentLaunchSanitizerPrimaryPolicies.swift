@@ -411,21 +411,39 @@ extension AgentLaunchSanitizer {
         ]
     )
 
+    // Mirrors `agy --help` (Antigravity CLI 1.5.22). An unlisted flag is width 1,
+    // so a missing value option leaves its value as a positional that ends the scan.
     static let antigravityPolicy = Policy(
         valueOptions: [
             "--add-dir",
+            "--agent",
             "--conversation",
+            "-r",
+            "--resume",
+            "--effort",
+            "--input-format",
+            "--json-schema",
             "--log-file",
+            "--mode",
+            "--model",
+            "--output-format",
             "--print-timeout",
+            "--project",
+            "--settings",
             "--prompt-interactive",
             "-i",
-            "--prompt",
-            "-p",
-            "--sandbox",
         ],
         optionalValueOptions: [
             "--continue",
             "-c",
+        ],
+        booleanOptions: [
+            "--dangerously-skip-permissions",
+            "--disable-slash-commands",
+            "--new-project",
+            "--remote-agent",
+            "--remote-control",
+            "--sandbox",
         ],
         nonRestorableCommands: [
             "changelog",
@@ -439,6 +457,8 @@ extension AgentLaunchSanitizer {
             "--continue",
             "-c",
             "--conversation",
+            "-r",
+            "--resume",
             "--prompt-interactive",
             "-i",
         ],
