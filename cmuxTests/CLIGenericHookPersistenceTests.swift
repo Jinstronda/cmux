@@ -458,6 +458,79 @@ extension CLINotifyProcessIntegrationRegressionTests {
         }
     }
 
+    /// agy restore ran `agy --conversation <surface UUID>` (or a subagent id) because
+    /// prompt-submit without an id stored the surface UUID, and subagent hooks
+    /// fire from the parent's tab. Neither may become the tab's session record.
+    func testAntigravityHooksNeverStoreSurfaceOrSubagentIdAsSession() throws {
+        let cliPath = try bundledCLIPath()
+        let socketPath = makeSocketPath("antigravity-identity")
+        let listenerFD = try bindUnixSocket(at: socketPath)
+        let state = MockSocketServerState()
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("cmux-antigravity-identity-\(UUID().uuidString)", isDirectory: true)
+        let workspaceId = "11111111-1111-1111-1111-111111111111"
+        let surfaceId = "22222222-2222-2222-2222-222222222222"
+        let parentId = "cb0733dc-8a69-4506-b35c-a5a1a491e06a"
+        let childId = "2b86c6a7-aacb-4c5e-a72d-af0d77ba8cd6"
+        let brain = root.appendingPathComponent(".gemini/antigravity-cli/brain", isDirectory: true)
+        let subagents = brain.appendingPathComponent("\(parentId)/.system_generated/subagents", isDirectory: true)
+        try FileManager.default.createDirectory(at: subagents, withIntermediateDirectories: true)
+        try Data("{}".utf8).write(to: subagents.appendingPathComponent("\(childId).json"))
+        defer {
+            Darwin.close(listenerFD)
+            unlink(socketPath)
+            try? FileManager.default.removeItem(at: root)
+        }
+
+        let environment: [String: String] = [
+            "HOME": root.path,
+            "PATH": "/usr/bin:/bin:/usr/sbin:/sbin",
+            "PWD": root.path,
+            "CMUX_SOCKET_PATH": socketPath,
+            "CMUX_WORKSPACE_ID": workspaceId,
+            "CMUX_SURFACE_ID": surfaceId,
+            "CMUX_AGENT_HOOK_STATE_DIR": root.path,
+            "CMUX_CLI_SENTRY_DISABLED": "1",
+        ]
+        startDetachedMockServer(listenerFD: listenerFD, state: state) { line in
+            guard let payload = self.jsonObject(line),
+                  let id = payload["id"] as? String,
+                  let method = payload["method"] as? String else {
+                return "OK"
+            }
+            switch method {
+            case "surface.list":
+                return self.surfaceListResponse(id: id, surfaceId: surfaceId)
+            default:
+                return self.v2Response(id: id, ok: true, result: [:])
+            }
+        }
+
+        for (subcommand, input) in [
+            ("session-start", #"{"session_id":"\#(parentId)","cwd":"\#(root.path)","hook_event_name":"SessionStart"}"#),
+            ("prompt-submit", #"{"cwd":"\#(root.path)"}"#),
+            ("prompt-submit", #"{"session_id":"\#(childId)","cwd":"\#(root.path)","hook_event_name":"PreInvocation"}"#),
+        ] {
+            let result = runProcess(
+                executablePath: cliPath,
+                arguments: ["hooks", "antigravity", subcommand],
+                environment: environment,
+                standardInput: input,
+                timeout: 5
+            )
+            XCTAssertFalse(result.timedOut, result.stderr)
+            XCTAssertEqual(result.status, 0, result.stderr)
+        }
+
+        let storeURL = root.appendingPathComponent("antigravity-hook-sessions.json", isDirectory: false)
+        let json = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(contentsOf: storeURL)) as? [String: Any])
+        let sessions = try XCTUnwrap(json["sessions"] as? [String: Any])
+        XCTAssertNotNil(sessions[parentId], "top-level conversation must be stored, saw \(sessions.keys)")
+        XCTAssertNil(sessions[surfaceId], "surface UUID stored as agy conversation")
+        XCTAssertNil(sessions[surfaceId.uppercased()], "surface UUID stored as agy conversation")
+        XCTAssertNil(sessions[childId], "subagent conversation stored on the parent's tab")
+    }
+
     func testAntigravityStopAndNotificationsUseGenericNotificationPath() throws {
         let cliPath = try bundledCLIPath()
         let socketPath = makeSocketPath("antigravity-notification")
