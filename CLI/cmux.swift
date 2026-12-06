@@ -38581,6 +38581,15 @@ export default {
         env: [String: String],
         cwd: String?
     ) -> String {
+        if def.name == "antigravity" {
+            // agy subagents report through the parent's tab and a missing id
+            // falls back to nothing: neither is the tab's conversation, and
+            // either one would become `agy --conversation <wrong id>` on restore.
+            return AntigravitySessionResolver.tabConversationId(
+                hookSessionId: normalizedHookValue(input.sessionId),
+                env: env
+            ) ?? ""
+        }
         if let sessionId = normalizedHookValue(input.sessionId) {
             return sessionId
         }
