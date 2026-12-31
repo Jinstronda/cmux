@@ -1,0 +1,26 @@
+#!/usr/bin/env bash
+# Fast (<2s) fork pre-commit checks for Jinstronda/cmux (joao branch).
+# Installed alongside upstream hooks via scripts/install-fork-hooks.sh.
+set -euo pipefail
+
+ROOT="$(git rev-parse --show-toplevel)"
+STAGED="$(git -C "$ROOT" -c core.quotepath=false diff --cached --name-only --diff-filter=ACMR)"
+[ -z "$STAGED" ] && exit 0
+
+if printf '%s\n' "$STAGED" | grep -E '^(Resources/bin/agy|tests/test_agy_wrapper_hooks\.py)$' >/dev/null; then
+  (cd "$ROOT" && python3 tests/test_agy_wrapper_hooks.py)
+fi
+
+if printf '%s\n' "$STAGED" | grep -E '^workers/cmux-paste-text/main\.m$' >/dev/null && command -v xcrun >/dev/null 2>&1; then
+  (cd "$ROOT" && xcrun clang -fsyntax-only -fobjc-arc -fmodules -Wall -Wextra -Werror workers/cmux-paste-text/main.m)
+fi
+
+if printf '%s\n' "$STAGED" | grep -E '^(\.github/workflows/.*\.ya?ml|tests/test_ci_workflow_duplicate_keys\.py)$' >/dev/null; then
+  if python3 -c "import yaml" >/dev/null 2>&1; then
+    (cd "$ROOT" && python3 tests/test_ci_workflow_duplicate_keys.py)
+  fi
+fi
+
+if printf '%s\n' "$STAGED" | grep -E '^\.github/scripts/fork_ci_changes\.py$' >/dev/null; then
+  (cd "$ROOT" && python3 .github/scripts/fork_ci_changes.py --test)
+fi

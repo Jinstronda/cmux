@@ -1,0 +1,200 @@
+name: Fork Fast Tests (joao)
+
+on:
+  pull_request:
+    branches:
+      - joao
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches:
+      - joao
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-fast-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/joao' }}
+
+jobs:
+  changes:
+    name: Changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      python_guards: ${{ steps.detect.outputs.python_guards }}
+      agent_launch: ${{ steps.detect.outputs.agent_launch }}
+      terminal_pasteboard: ${{ steps.detect.outputs.terminal_pasteboard }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          fetch-depth: 2
+          sparse-checkout: |
+            /.github/scripts/fork_ci_changes.py
+          sparse-checkout-cone-mode: false
+      - name: Self-test change classifier
+        run: python3 .github/scripts/fork_ci_changes.py --test
+      - name: Detect affected lanes
+        id: detect
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF: ${{ github.ref }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          BASE="$PR_BASE"
+          if [ -z "$BASE" ]; then
+            BASE="$PUSH_BEFORE"
+          fi
+          if [ "$EVENT_NAME" != "pull_request" ] && [ -n "$BASE" ] && [ "$BASE" != "0000000000000000000000000000000000000000" ]; then
+            git fetch --no-tags --filter=blob:none --depth=1 origin "$BASE" 2>/dev/null || true
+          fi
+          python3 .github/scripts/fork_ci_changes.py \
+            --event "$EVENT_NAME" \
+            --ref "$REF" \
+            --base-sha "$BASE" \
+            --head-sha HEAD \
+            --github-output "$GITHUB_OUTPUT"
+
+  # ~10s Linux check covering Resources/bin/agy wrapper hooks and all workflow YAML duplicate keys.
+  fork_python_guards:
+    name: Fork Python & YAML guards
+    needs: changes
+    if: ${{ needs.changes.outputs.python_guards != 'false' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Run fork Python & workflow guards
+        run: |
+          set -euo pipefail
+          python -m venv "$RUNNER_TEMP/guard-venv"
+          "$RUNNER_TEMP/guard-venv/bin/pip" install --quiet --disable-pip-version-check "pyyaml>=6,<7"
+          python tests/test_agy_wrapper_hooks.py
+          "$RUNNER_TEMP/guard-venv/bin/python" tests/test_ci_workflow_duplicate_keys.py
+          bash -n scripts/git-hooks/fork-pre-commit scripts/install-fork-hooks.sh
+
+  # Runs all 877 Swift Testing checks in CMUXAgentLaunch (including Antigravity restore tests)
+  # standalone without building the 50m Xcode app or downloading GhosttyKit.
+  agent_launch_tests:
+    name: CMUXAgentLaunch Swift tests
+    needs: changes
+    if: ${{ needs.changes.outputs.agent_launch != 'false' }}
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+      - name: Select Xcode
+        run: ./scripts/select-ci-xcode.sh
+      - name: Compute Xcode toolchain hash
+        id: xcode
+        run: echo "hash=$(xcodebuild -version | shasum -a 256 | cut -c1-16)" >> "$GITHUB_OUTPUT"
+      - name: Restore CMUXAgentLaunch SwiftPM build cache (read-only on PRs)
+        id: spm_build
+        uses: actions/cache/restore@v4
+        with:
+          path: Packages/macOS/CMUXAgentLaunch/.build
+          key: cmux-agent-launch-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.hash }}-${{ hashFiles('Packages/macOS/CMUXAgentLaunch/Package.swift', 'Packages/macOS/CMUXAgentLaunch/Sources/**/*.swift', 'Packages/macOS/CMUXAgentLaunch/Tests/**/*.swift') }}
+          restore-keys: cmux-agent-launch-build-v2-${{ runner.os }}-${{ runner.arch }}-${{ steps.xcode.outputs.hash }}-
+      - name: Run CMUXAgentLaunchTests (877 tests)
+        run: |
+          set -euo pipefail
+          START=$SECONDS
+          swift test --package-path Packages/macOS/CMUXAgentLaunch
+          echo "- CMUXAgentLaunchTests: $((SECONDS - START))s" >> "$GITHUB_STEP_SUMMARY"
+      - name: Save CMUXAgentLaunch SwiftPM build cache (joao only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/joao' && steps.spm_build.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: Packages/macOS/CMUXAgentLaunch/.build
+          key: ${{ steps.spm_build.outputs.cache-primary-key }}
+
+  # Runs CmuxTerminal & CmuxTerminalCore SwiftPM tests + Objective-C syntax check on paste worker
+  # without compiling the full 50m cmux app.
+  terminal_pasteboard_tests:
+    name: CmuxTerminal & paste worker tests
+    needs: changes
+    if: ${{ needs.changes.outputs.terminal_pasteboard != 'false' }}
+    runs-on: macos-15
+    timeout-minutes: 20
+    env:
+      GHOSTTYKIT_ARCHIVE_CACHE_DIR: ${{ runner.temp }}/ghosttykit-cache
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          filter: blob:none
+          fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+      - name: Initialize vendor/bonsplit submodule & resolve ghostty pin
+        id: pins
+        run: |
+          set -euo pipefail
+          bash scripts/ci/init-submodule.sh vendor/bonsplit
+          echo "ghostty_sha=$(git rev-parse HEAD:ghostty)" >> "$GITHUB_OUTPUT"
+      - name: Select Xcode
+        run: ./scripts/select-ci-xcode.sh
+      - name: Check paste worker Objective-C compilation
+        run: xcrun clang -fsyntax-only -fobjc-arc -fmodules -Wall -Wextra -Werror workers/cmux-paste-text/main.m
+      - name: Restore GhosttyKit archive cache (shared with build-patched-classic)
+        id: ghostty_cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ghosttykit-cache
+          key: cmux-classic-ghosttykit-v1-${{ steps.pins.outputs.ghostty_sha }}-${{ hashFiles('scripts/ghosttykit-checksums.txt') }}
+      - name: Download pre-built GhosttyKit.xcframework
+        env:
+          GHOSTTY_SHA: ${{ steps.pins.outputs.ghostty_sha }}
+        run: ./scripts/download-prebuilt-ghosttykit.sh
+      - name: Save GhosttyKit archive cache (joao only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/joao' && steps.ghostty_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ghosttykit-cache
+          key: ${{ steps.ghostty_cache.outputs.cache-primary-key }}
+      - name: Run CmuxTerminalCore & CmuxTerminal package tests
+        run: |
+          set -euo pipefail
+          START=$SECONDS
+          printf 'CmuxTerminalCore\nCmuxTerminal\n' > "$RUNNER_TEMP/selected_packages.txt"
+          SELECTED_COUNT=2 SELECTED_PACKAGES="$RUNNER_TEMP/selected_packages.txt" \
+            bash scripts/ci/package-test-lane.sh packages
+          echo "- CmuxTerminal + CmuxTerminalCore tests: $((SECONDS - START))s" >> "$GITHUB_STEP_SUMMARY"
+
+  check:
+    name: Fork Fast Check
+    if: ${{ always() }}
+    needs: [changes, fork_python_guards, agent_launch_tests, terminal_pasteboard_tests]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Require every selected fast job to pass
+        env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: |
+          echo "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          echo "$RESULTS" | jq -e '
+            .changes.outputs as $g
+            | {fork_python_guards: "python_guards", agent_launch_tests: "agent_launch", terminal_pasteboard_tests: "terminal_pasteboard"} as $lane
+            | .changes.result == "success"
+            and all(
+                to_entries[] | select(.key != "changes");
+                .value.result == "success"
+                or (.value.result == "skipped" and $g[$lane[.key]] == "false")
+              )' > /dev/null
