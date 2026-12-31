@@ -218,7 +218,7 @@ final class CmuxEventSubscription: @unchecked Sendable {
 
 // Sendable safety: event state is protected by `lock`; disk appends are delegated to `CmuxEventLogWriter`.
 final class CmuxEventBus: @unchecked Sendable {
-    private struct PersistedEventRestore {
+    struct PersistedEventRestore {
         let events: [[String: Any]]
         let allEvents: [[String: Any]]
         let nextSequence: Int64
@@ -284,6 +284,7 @@ final class CmuxEventBus: @unchecked Sendable {
     private var restoreTask: Task<Void, Never>?
     private var nextSequence: Int64 = 1
     private var retained: [[String: Any]] = []
+    private var retainedHead = 0
     private var subscriptions: [UUID: CmuxEventSubscription] = [:]
     private var pendingPublishes: [PendingPublish] = []
     private var pendingSubscriptions: [UUID: PendingSubscription] = [:]
@@ -357,6 +358,8 @@ final class CmuxEventBus: @unchecked Sendable {
     ) {
         let occurredAt = Self.isoTimestamp(Date())
         let cleanPayload = Self.sanitizedJSONValue(payload)
+        let cleanOrigin = CmuxAutomationInvocationContext.eventOrigin?.foundationObject
+            .map(Self.sanitizedJSONValue)
         let pending = PendingPublish(
             name: name,
             category: category,
@@ -367,7 +370,7 @@ final class CmuxEventBus: @unchecked Sendable {
             paneId: paneId,
             windowId: windowId,
             payload: cleanPayload,
-            automationOrigin: CmuxAutomationInvocationContext.eventOrigin?.foundationObject
+            automationOrigin: cleanOrigin
         )
 
         lock.lock()
@@ -402,10 +405,17 @@ final class CmuxEventBus: @unchecked Sendable {
         lock.lock()
         let sequence = nextSequence
         nextSequence += 1
-        let publication = appendEventLocked(pending, sequence: sequence)
+        let prepared = Self.buildAndEncodeEvent(
+            pending,
+            sequence: sequence,
+            bootId: bootId,
+            maxBytes: maxEventLineBytes
+        )
+        let publication = appendEventLocked(prepared.event, encodedLine: prepared.encodedLine, sequence: sequence)
         lock.unlock()
         deliver(publication)
     }
+
     private func publishDurableOnPublicationQueue(_ pending: PendingPublish) {
         guard let sequenceStore,
               let sequence = sequenceStore.allocate() else {
@@ -419,14 +429,61 @@ final class CmuxEventBus: @unchecked Sendable {
             return
         }
 
+        // Build, enforce byte limits, and encode JSON off-lock on the serial
+        // publication queue so callers (including the main thread calling
+        // `publish()`/`subscribe()`) never block on JSONSerialization.
+        let prepared = Self.buildAndEncodeEvent(
+            pending,
+            sequence: sequence,
+            bootId: bootId,
+            maxBytes: maxEventLineBytes
+        )
+
         lock.lock()
-        let publication = appendEventLocked(pending, sequence: sequence)
+        let publication = appendEventLocked(prepared.event, encodedLine: prepared.encodedLine, sequence: sequence)
         lock.unlock()
         deliver(publication)
     }
+
     /// The caller must hold ``lock`` while appending the event.
-    private func appendEventLocked(_ pending: PendingPublish, sequence: Int64) -> EventPublication {
+    private func appendEventLocked(
+        _ event: [String: Any],
+        encodedLine: String?,
+        sequence: Int64
+    ) -> EventPublication {
         nextSequence = max(nextSequence, sequence + 1)
+        appendRetainedLocked(event)
+        let liveSubscriptions = Array(subscriptions.values)
+        return EventPublication(event: event, encodedLine: encodedLine, subscriptions: liveSubscriptions)
+    }
+
+    private var retainedCountLocked: Int {
+        retained.count - retainedHead
+    }
+
+    private var oldestRetainedLocked: [String: Any]? {
+        retainedHead < retained.count ? retained[retainedHead] : nil
+    }
+
+    private func appendRetainedLocked(_ event: [String: Any]) {
+        retained.append(event)
+        let overflow = (retained.count - retainedHead) - retainedEventLimit
+        if overflow > 0 {
+            retainedHead += overflow
+            let compactionThreshold = max(1, min(256, retainedEventLimit))
+            if retainedHead >= compactionThreshold {
+                retained.removeFirst(retainedHead)
+                retainedHead = 0
+            }
+        }
+    }
+
+    private static func buildAndEncodeEvent(
+        _ pending: PendingPublish,
+        sequence: Int64,
+        bootId: String,
+        maxBytes: Int
+    ) -> (event: [String: Any], encodedLine: String?) {
         var event: [String: Any] = [
             "type": "event",
             "protocol": Self.protocolName,
@@ -434,28 +491,21 @@ final class CmuxEventBus: @unchecked Sendable {
             "boot_id": bootId,
             "seq": sequence,
             "id": "\(bootId)-\(sequence)",
-            "name": pending.name,
-            "category": pending.category,
-            "source": pending.source,
+            "name": truncatedString(pending.name, maxUTF8Bytes: maxSanitizedStringBytes),
+            "category": truncatedString(pending.category, maxUTF8Bytes: maxSanitizedStringBytes),
+            "source": truncatedString(pending.source, maxUTF8Bytes: maxSanitizedStringBytes),
             "occurred_at": pending.occurredAt,
-            "workspace_id": pending.workspaceId ?? NSNull(),
-            "surface_id": pending.surfaceId ?? NSNull(),
-            "pane_id": pending.paneId ?? NSNull(),
-            "window_id": pending.windowId ?? NSNull(),
+            "workspace_id": pending.workspaceId.map { truncatedString($0, maxUTF8Bytes: maxSanitizedStringBytes) } ?? NSNull(),
+            "surface_id": pending.surfaceId.map { truncatedString($0, maxUTF8Bytes: maxSanitizedStringBytes) } ?? NSNull(),
+            "pane_id": pending.paneId.map { truncatedString($0, maxUTF8Bytes: maxSanitizedStringBytes) } ?? NSNull(),
+            "window_id": pending.windowId.map { truncatedString($0, maxUTF8Bytes: maxSanitizedStringBytes) } ?? NSNull(),
             "payload": pending.payload
         ]
         if let automationOrigin = pending.automationOrigin {
             event["automation_origin"] = automationOrigin
         }
 
-        event = Self.eventByApplyingEncodedByteLimit(event, maxBytes: maxEventLineBytes)
-        retained.append(event)
-        if retained.count > retainedEventLimit {
-            retained.removeFirst(retained.count - retainedEventLimit)
-        }
-        let encodedLine = Self.encodeLine(event)
-        let liveSubscriptions = Array(subscriptions.values)
-        return EventPublication(event: event, encodedLine: encodedLine, subscriptions: liveSubscriptions)
+        return eventAndEncodedLineByApplyingByteLimit(event, maxBytes: maxBytes)
     }
 
     private func deliver(_ publication: EventPublication) {
@@ -517,16 +567,16 @@ final class CmuxEventBus: @unchecked Sendable {
             ]
             return CmuxEventSubscriptionSnapshot(subscription: subscription, replay: [], ack: ack)
         }
-        let oldestSequence = Self.int64(retained.first?["seq"]) ?? nextSequence
+        let oldestSequence = Self.int64(oldestRetainedLocked?["seq"]) ?? nextSequence
         let latestSequence = nextSequence - 1
-        let replay = retained.filter { event in
+        let replay = retained[retainedHead...].filter { event in
             let seq = Self.int64(event["seq"]) ?? 0
             let after = afterSequence ?? latestSequence
             return seq > after && subscription.accepts(event)
         }
         let requestedAfter = afterSequence ?? latestSequence
         let gapReason: String? = afterSequence.flatMap { after in
-            if !retained.isEmpty, after < oldestSequence - 1 {
+            if retainedCountLocked > 0, after < oldestSequence - 1 {
                 return "requested sequence is older than the retained in-memory event log"
             }
             if after > latestSequence {
@@ -581,6 +631,7 @@ final class CmuxEventBus: @unchecked Sendable {
             return
         }
         retained = restored.events
+        retainedHead = 0
         nextSequence = restored.nextSequence
         restoreGap = restored.gap
         lock.unlock()
@@ -601,7 +652,7 @@ final class CmuxEventBus: @unchecked Sendable {
             pendingSubscriptions.removeAll()
             let publishesToFlush = pendingPublishes
             pendingPublishes.removeAll()
-            let replayWindow = retained
+            let replayWindow = Array(retained[retainedHead...])
             lock.unlock()
 
             for pending in subscriptionsToReplay {
@@ -665,7 +716,7 @@ final class CmuxEventBus: @unchecked Sendable {
     func retainedSnapshot() -> [[String: Any]] {
         lock.lock()
         defer { lock.unlock() }
-        return retained
+        return Array(retained[retainedHead...])
     }
 #if DEBUG
     func resetForTesting() {
@@ -677,6 +728,7 @@ final class CmuxEventBus: @unchecked Sendable {
         restoreGap = false
         nextSequence = 1
         retained.removeAll()
+        retainedHead = 0
         let active = Array(subscriptions.values)
         subscriptions.removeAll()
         pendingPublishes.removeAll()
@@ -708,160 +760,12 @@ final class CmuxEventBus: @unchecked Sendable {
             .appendingPathComponent("events.jsonl")
     }
 
-    /// Restores the most recent event window from the append-only log.
-    ///
-    /// The original stream used a per-process sequence counter. When an old
-    /// segment repeats a sequence, rebase only that duplicate onto the restored
-    /// high-water mark. Leased ranges can be written out of order by different
-    /// processes, so unique lower sequences must remain intact and are sorted for replay.
-    private static func loadPersistedEvents(
-        eventLogURL: URL,
-        maxEventLogBytes: UInt64,
-        retainedEventLimit: Int
-    ) -> PersistedEventRestore {
-        let rotatedURL = eventLogURL.appendingPathExtension("1")
-        var segments: [[[String: Any]]] = []
-        var gap = false
-        var needsRewrite = false
-
-        for url in [rotatedURL, eventLogURL] {
-            guard FileManager.default.fileExists(atPath: url.path) else {
-                continue
-            }
-            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-                  let size = attributes[.size] as? NSNumber,
-                  size.uint64Value <= maxEventLogBytes,
-                  let data = try? Data(contentsOf: url),
-                  let text = String(data: data, encoding: .utf8) else {
-                gap = true
-                continue
-            }
-
-            var segment: [[String: Any]] = []
-            for line in text.split(whereSeparator: \.isNewline) {
-                guard let lineData = String(line).data(using: .utf8),
-                      let object = try? JSONSerialization.jsonObject(with: lineData) as? [String: Any],
-                      object["type"] as? String == "event",
-                      let sequence = int64(object["seq"]),
-                      sequence > 0 else {
-                    gap = true
-                    needsRewrite = true
-                    continue
-                }
-                segment.append(object)
-            }
-            segments.append(segment)
-        }
-
-        var loaded = segments.flatMap { $0 }
-        let sequenceStore = CmuxEventSequenceStore(eventLogURL: eventLogURL)
-        let persistedHighWater = sequenceStore.current()
-        var originalSequences = Set<Int64>()
-        var duplicateCount = 0
-        var originalMaximum: Int64 = 0
-        for event in loaded {
-            guard let sequence = int64(event["seq"]) else { continue }
-            if !originalSequences.insert(sequence).inserted {
-                duplicateCount += 1
-            }
-            originalMaximum = max(originalMaximum, sequence)
-        }
-        let rebaseRange = duplicateCount > 0
-            ? sequenceStore.reserve(count: duplicateCount, minimum: max(originalMaximum, persistedHighWater))
-            : nil
-        var normalizedEvents: [[String: Any]] = []
-        var seenSequences = Set<Int64>()
-        var highestSequence: Int64 = 0
-        var nextRebaseSequence = rebaseRange?.start
-        for var event in loaded {
-            guard let originalSequence = int64(event["seq"]) else { continue }
-            let normalizedSequence: Int64
-            if seenSequences.contains(originalSequence) {
-                guard let rebaseSequence = nextRebaseSequence else {
-                    gap = true
-                    needsRewrite = true
-                    continue
-                }
-                normalizedSequence = rebaseSequence
-                nextRebaseSequence = rebaseSequence < Int64.max ? rebaseSequence + 1 : nil
-            } else {
-                normalizedSequence = originalSequence
-            }
-            if normalizedSequence != originalSequence {
-                event["legacy_seq"] = NSNumber(value: originalSequence)
-                event["seq"] = NSNumber(value: normalizedSequence)
-                needsRewrite = true
-            }
-            normalizedEvents.append(event)
-            seenSequences.insert(normalizedSequence)
-            highestSequence = max(highestSequence, normalizedSequence)
-        }
-        loaded = normalizedEvents
-
-        loaded.sort { lhs, rhs in
-            (int64(lhs["seq"]) ?? 0) < (int64(rhs["seq"]) ?? 0)
-        }
-
-        let nextSequence = max(highestSequence, persistedHighWater) + 1
-
-        return PersistedEventRestore(
-            events: Array(loaded.suffix(max(1, retainedEventLimit))),
-            allEvents: loaded,
-            nextSequence: nextSequence,
-            gap: gap,
-            needsRewrite: needsRewrite
-        )
-    }
-
-    private static func rewritePersistedEvents(
-        _ events: [[String: Any]],
-        eventLogURL: URL,
-        maxEventLogBytes: UInt64
-    ) {
-        let fileManager = FileManager.default
-        var segments: [[String]] = [[]]
-        var currentSize: UInt64 = 0
-
-        for event in events {
-            var persistedEvent = event
-            persistedEvent.removeValue(forKey: "legacy_seq")
-            guard let line = encodeLine(persistedEvent) else { return }
-            let lineBytes = UInt64(line.utf8.count) + 1
-            guard lineBytes <= maxEventLogBytes else { return }
-            if currentSize > 0, currentSize + lineBytes > maxEventLogBytes {
-                segments.append([])
-                currentSize = 0
-            }
-            segments[segments.count - 1].append(line)
-            currentSize += lineBytes
-        }
-
-        if segments.count > 2 {
-            segments = Array(segments.suffix(2))
-        }
-
-        do {
-            try fileManager.createDirectory(
-                at: eventLogURL.deletingLastPathComponent(),
-                withIntermediateDirectories: true
-            )
-            let rotatedURL = eventLogURL.appendingPathExtension("1")
-            if segments.count == 2 {
-                try Data((segments[0].joined(separator: "\n") + "\n").utf8)
-                    .write(to: rotatedURL, options: .atomic)
-            } else if fileManager.fileExists(atPath: rotatedURL.path) {
-                try fileManager.removeItem(at: rotatedURL)
-            }
-            let current = segments.last ?? []
-            try Data((current.isEmpty ? "" : current.joined(separator: "\n") + "\n").utf8)
-                .write(to: eventLogURL, options: .atomic)
-        } catch {
-            // Recovery remains usable in memory; the next restore will retry the rewrite.
-        }
-    }
-
     static func encodeLine(_ object: [String: Any]) -> String? {
         let clean = sanitizedJSONValue(object)
+        return encodeSanitizedJSON(clean)
+    }
+
+    private static func encodeSanitizedJSON(_ clean: Any) -> String? {
         guard JSONSerialization.isValidJSONObject(clean),
               let data = try? JSONSerialization.data(withJSONObject: clean, options: [.sortedKeys]),
               let string = String(data: data, encoding: .utf8) else {
@@ -888,12 +792,6 @@ final class CmuxEventBus: @unchecked Sendable {
             return "[truncated: max depth]"
         }
 
-        let mirror = Mirror(reflecting: value)
-        if mirror.displayStyle == .optional {
-            guard let child = mirror.children.first else { return NSNull() }
-            return sanitizedJSONValue(child.value, depth: depth + 1)
-        }
-
         switch value {
         case let value as NSNull:
             return value
@@ -906,6 +804,10 @@ final class CmuxEventBus: @unchecked Sendable {
         case let value as NSNumber:
             if CFGetTypeID(value) == CFBooleanGetTypeID() {
                 return value.boolValue
+            }
+            let objCType = value.objCType.pointee
+            if objCType == CChar(UInt8(ascii: "d")) || objCType == CChar(UInt8(ascii: "f")) {
+                return value.doubleValue.isFinite ? value : NSNull()
             }
             return value
         case let value as Bool:
@@ -922,8 +824,14 @@ final class CmuxEventBus: @unchecked Sendable {
             return value.isFinite ? Double(value) : NSNull()
         case let value as [String: Any]:
             var result: [String: Any] = [:]
+            result.reserveCapacity(min(value.count, maxSanitizedObjectEntries))
             for key in value.keys.sorted().prefix(maxSanitizedObjectEntries) {
-                result[truncatedString(key, maxUTF8Bytes: 256)] = sanitizedJSONValue(value[key] as Any, depth: depth + 1)
+                let sanitizedKey = truncatedString(key, maxUTF8Bytes: 256)
+                if let entry = value[key] {
+                    result[sanitizedKey] = sanitizedJSONValue(entry, depth: depth + 1)
+                } else {
+                    result[sanitizedKey] = NSNull()
+                }
             }
             if value.count > maxSanitizedObjectEntries {
                 result["__cmux_truncated_entries"] = value.count - maxSanitizedObjectEntries
@@ -936,15 +844,27 @@ final class CmuxEventBus: @unchecked Sendable {
             }
             return result
         default:
+            // Only fall back to Swift reflection for boxed Optional.none or
+            // custom types, avoiding Swift runtime conformance-cache contention
+            // on every primitive/container JSON value.
+            let mirror = Mirror(reflecting: value)
+            if mirror.displayStyle == .optional {
+                guard let child = mirror.children.first else { return NSNull() }
+                return sanitizedJSONValue(child.value, depth: depth + 1)
+            }
             return truncatedString(String(describing: value), maxUTF8Bytes: maxSanitizedStringBytes)
         }
     }
 
-    private static func eventByApplyingEncodedByteLimit(_ event: [String: Any], maxBytes: Int) -> [String: Any] {
+    private static func eventAndEncodedLineByApplyingByteLimit(
+        _ event: [String: Any],
+        maxBytes: Int
+    ) -> (event: [String: Any], encodedLine: String?) {
+        let initialLine = encodeSanitizedJSON(event) ?? encodeLine(event)
         guard maxBytes > 0,
-              let line = encodeLine(event),
+              let line = initialLine,
               line.utf8.count > maxBytes else {
-            return event
+            return (event, initialLine)
         }
 
         var compact = event
@@ -957,8 +877,8 @@ final class CmuxEventBus: @unchecked Sendable {
             "original_payload_keys": Array(payload.keys.sorted().prefix(64))
         ]
 
-        if let line = encodeLine(compact), line.utf8.count <= maxBytes {
-            return compact
+        if let compactLine = encodeSanitizedJSON(compact), compactLine.utf8.count <= maxBytes {
+            return (compact, compactLine)
         }
 
         compact["payload"] = [
@@ -966,7 +886,7 @@ final class CmuxEventBus: @unchecked Sendable {
             "reason": "event exceeded max encoded byte limit",
             "max_bytes": maxBytes
         ]
-        return compact
+        return (compact, encodeSanitizedJSON(compact))
     }
 
     private static func truncatedString(_ value: String, maxUTF8Bytes: Int) -> String {
