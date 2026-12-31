@@ -1,5 +1,7 @@
 import CmuxAgentChat
+import Darwin
 public import Foundation
+import os
 
 /// Reads the per-agent hook session stores (`~/.cmuxterm/<agent>-hook-sessions.json`)
 /// the `cmux hooks` CLI maintains, yielding terminal bindings and transcript
@@ -45,7 +47,61 @@ public struct AgentChatHookSessionStore: Sendable {
         }
     }
 
+    private struct FileFingerprint: Equatable, Sendable {
+        let device: dev_t
+        let inode: ino_t
+        let size: off_t
+        let modifiedSeconds: Int
+        let modifiedNanoseconds: Int
+        let changedSeconds: Int
+        let changedNanoseconds: Int
+
+        static func capture(path: String) -> (fingerprint: FileFingerprint?, missing: Bool) {
+            var info = stat()
+            guard path.withCString({ stat($0, &info) }) == 0 else {
+                let code = errno
+                return (nil, code == ENOENT || code == ENOTDIR)
+            }
+            let fingerprint = FileFingerprint(
+                device: info.st_dev,
+                inode: info.st_ino,
+                size: info.st_size,
+                modifiedSeconds: info.st_mtimespec.tv_sec,
+                modifiedNanoseconds: info.st_mtimespec.tv_nsec,
+                changedSeconds: info.st_ctimespec.tv_sec,
+                changedNanoseconds: info.st_ctimespec.tv_nsec
+            )
+            return (fingerprint, false)
+        }
+    }
+
+    private struct CachedStoreFile: Sendable {
+        let fingerprint: FileFingerprint
+        let entries: [Entry]
+        let entriesByID: [String: Entry]
+    }
+
+    private final class FileCache: Sendable {
+        private let state = OSAllocatedUnfairLock<[String: CachedStoreFile]>(initialState: [:])
+
+        func lookup(path: String, fingerprint: FileFingerprint) -> CachedStoreFile? {
+            state.withLock { cache in
+                guard let cached = cache[path], cached.fingerprint == fingerprint else { return nil }
+                return cached
+            }
+        }
+
+        func store(_ file: CachedStoreFile, forPath path: String) {
+            state.withLock { $0[path] = file }
+        }
+
+        func remove(forPath path: String) {
+            state.withLock { _ = $0.removeValue(forKey: path) }
+        }
+    }
+
     private let homeDirectory: URL
+    private let cache = FileCache()
 
     /// Creates a store reader.
     ///
@@ -61,27 +117,7 @@ public struct AgentChatHookSessionStore: Sendable {
     ///   `codex`, ...), which names the store file.
     /// - Returns: All entries, or empty when the store is absent/malformed.
     public func entries(agentSource: String) -> [Entry] {
-        let file = homeDirectory
-            .appendingPathComponent(".cmuxterm", isDirectory: true)
-            .appendingPathComponent("\(agentSource)-hook-sessions.json", isDirectory: false)
-        guard let data = try? Data(contentsOf: file),
-              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return []
-        }
-        let sessions = (root["sessions"] as? [String: Any]) ?? root
-        return sessions.compactMap { key, value in
-            guard let entry = value as? [String: Any] else { return nil }
-            let updatedAt = (entry["updatedAt"] as? TimeInterval).map(Date.init(timeIntervalSince1970:))
-            return Entry(
-                sessionID: key,
-                workspaceID: Self.nonEmpty(entry["workspaceId"] as? String),
-                surfaceID: Self.nonEmpty(entry["surfaceId"] as? String),
-                workingDirectory: Self.nonEmpty(entry["cwd"] as? String),
-                transcriptPath: Self.nonEmpty(entry["transcriptPath"] as? String),
-                pid: entry["pid"] as? Int,
-                updatedAt: updatedAt
-            )
-        }
+        loadCachedFile(agentSource: agentSource)?.entries ?? []
     }
 
     /// Reads one session's entry from one agent's store.
@@ -91,7 +127,74 @@ public struct AgentChatHookSessionStore: Sendable {
     ///   - sessionID: The session to look up.
     /// - Returns: The entry, or `nil` when absent.
     public func entry(agentSource: String, sessionID: String) -> Entry? {
-        entries(agentSource: agentSource).first { $0.sessionID == sessionID }
+        loadCachedFile(agentSource: agentSource)?.entriesByID[sessionID]
+    }
+
+    private func loadCachedFile(agentSource: String) -> CachedStoreFile? {
+        let file = homeDirectory
+            .appendingPathComponent(".cmuxterm", isDirectory: true)
+            .appendingPathComponent("\(agentSource)-hook-sessions.json", isDirectory: false)
+        let path = file.path
+        let probe = FileFingerprint.capture(path: path)
+        if probe.missing {
+            cache.remove(forPath: path)
+            return nil
+        }
+        if let fingerprint = probe.fingerprint,
+           let cached = cache.lookup(path: path, fingerprint: fingerprint) {
+            return cached
+        }
+        guard let data = try? Data(contentsOf: file),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            cache.remove(forPath: path)
+            return nil
+        }
+        let sessions = (root["sessions"] as? [String: Any]) ?? root
+        var entries: [Entry] = []
+        entries.reserveCapacity(sessions.count)
+        var entriesByID: [String: Entry] = [:]
+        entriesByID.reserveCapacity(sessions.count)
+        for (key, value) in sessions {
+            guard let raw = value as? [String: Any] else { continue }
+            let updatedAt = (raw["updatedAt"] as? TimeInterval).map(Date.init(timeIntervalSince1970:))
+            let entry = Entry(
+                sessionID: key,
+                workspaceID: Self.nonEmpty(raw["workspaceId"] as? String),
+                surfaceID: Self.nonEmpty(raw["surfaceId"] as? String),
+                workingDirectory: Self.nonEmpty(raw["cwd"] as? String),
+                transcriptPath: Self.nonEmpty(raw["transcriptPath"] as? String),
+                pid: raw["pid"] as? Int,
+                updatedAt: updatedAt
+            )
+            entries.append(entry)
+            entriesByID[key] = entry
+        }
+
+        if let fingerprint = probe.fingerprint {
+            let postProbe = FileFingerprint.capture(path: path)
+            let parsed = CachedStoreFile(
+                fingerprint: fingerprint,
+                entries: entries,
+                entriesByID: entriesByID
+            )
+            if postProbe.fingerprint == fingerprint {
+                cache.store(parsed, forPath: path)
+            }
+            return parsed
+        }
+        return CachedStoreFile(
+            fingerprint: FileFingerprint(
+                device: 0,
+                inode: 0,
+                size: 0,
+                modifiedSeconds: 0,
+                modifiedNanoseconds: 0,
+                changedSeconds: 0,
+                changedNanoseconds: 0
+            ),
+            entries: entries,
+            entriesByID: entriesByID
+        )
     }
 
     private static func nonEmpty(_ value: String?) -> String? {

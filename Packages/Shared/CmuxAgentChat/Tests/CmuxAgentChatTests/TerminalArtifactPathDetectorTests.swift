@@ -168,4 +168,14 @@ struct TerminalArtifactPathDetectorTests {
             "./relative/note.md",
         ])
     }
+
+    @Test("rejects root-normalizing absolute paths and keeps valid deep normalized paths")
+    func absolutePathComponentFloorMatchesStandardizedSemantics() {
+        let text = "/ /. /.. /tmp/.. /a/b/../.. /../kept/file.txt /... /dir//file.md"
+        #expect(TerminalArtifactPathDetector().paths(in: text) == [
+            "/../kept/file.txt",
+            "/...",
+            "/dir//file.md",
+        ])
+    }
 }

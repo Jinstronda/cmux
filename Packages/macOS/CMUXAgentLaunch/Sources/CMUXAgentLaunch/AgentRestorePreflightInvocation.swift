@@ -22,12 +22,20 @@ public struct AgentRestorePreflightInvocation: Equatable, Sendable {
         self.environment = environment
     }
 
-    /// Ceiling applied to one preflight invocation.
+    /// Default ceiling applied to one preflight invocation when no environment
+    /// override is supplied.
     ///
     /// The restore command runs the preflight before `execve`, so this is the
     /// product-visible ceiling on "provider setup" before restore reports that
     /// setup took too long.
     public static let defaultTimeoutSeconds: Double = 10
+
+    /// Upper bound for an explicit ``timeoutEnvironmentKey`` override.
+    ///
+    /// Allows restore-storm callers (for example restoring 15+ tabs at startup)
+    /// to raise the budget above ``defaultTimeoutSeconds`` without allowing an
+    /// unbounded hang.
+    public static let maximumTimeoutSeconds: Double = 60
 
     /// Environment key that replaces ``defaultTimeoutSeconds``.
     ///
@@ -39,8 +47,8 @@ public struct AgentRestorePreflightInvocation: Equatable, Sendable {
     /// Resolves the preflight budget for `environment`.
     ///
     /// - Parameter environment: Process environment to read the override from.
-    /// - Returns: The override when it parses to a finite positive number of
-    ///   seconds no greater than the default, otherwise
+    /// - Returns: The override clamped to ``maximumTimeoutSeconds`` when it
+    ///   parses to a finite positive number of seconds, otherwise
     ///   ``defaultTimeoutSeconds``.
     public static func timeoutSeconds(environment: [String: String]) -> Double {
         guard let raw = environment[timeoutEnvironmentKey]?
@@ -50,6 +58,6 @@ public struct AgentRestorePreflightInvocation: Equatable, Sendable {
             value > 0 else {
             return defaultTimeoutSeconds
         }
-        return min(value, defaultTimeoutSeconds)
+        return min(value, maximumTimeoutSeconds)
     }
 }
