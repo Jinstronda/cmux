@@ -53,7 +53,7 @@ public struct LiveSetting<Value: SettingCodable>: DynamicProperty {
     ///
     /// - Parameter keyPath: Key path to the catalog's ``DefaultsKey`` for this value.
     public init(_ keyPath: KeyPath<SettingCatalog, DefaultsKey<Value>>) {
-        let key = SettingCatalog()[keyPath: keyPath]
+        let key = SettingCatalog.shared[keyPath: keyPath]
         _value = State(initialValue: key.defaultValue)
         makeStream = { runtime in
             runtime.userDefaultsStore.values(for: key)
@@ -67,7 +67,7 @@ public struct LiveSetting<Value: SettingCodable>: DynamicProperty {
     ///
     /// - Parameter keyPath: Key path to the catalog's ``JSONKey`` for this value.
     public init(_ keyPath: KeyPath<SettingCatalog, JSONKey<Value>>) {
-        let key = SettingCatalog()[keyPath: keyPath]
+        let key = SettingCatalog.shared[keyPath: keyPath]
         _value = State(initialValue: key.defaultValue)
         makeStream = { runtime in
             runtime.jsonStore.values(for: key)
@@ -88,7 +88,7 @@ public struct LiveSetting<Value: SettingCodable>: DynamicProperty {
     ///
     /// - Parameter keyPath: Key path to the catalog's ``SecretFileKey``.
     public init(_ keyPath: KeyPath<SettingCatalog, SecretFileKey>) where Value == String {
-        let key = SettingCatalog()[keyPath: keyPath]
+        let key = SettingCatalog.shared[keyPath: keyPath]
         _value = State(initialValue: key.defaultValue)
         makeStream = { runtime in
             runtime.secretStore.values(for: key)

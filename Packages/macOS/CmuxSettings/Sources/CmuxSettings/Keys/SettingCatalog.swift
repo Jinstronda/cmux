@@ -22,6 +22,11 @@ import Foundation
 /// await store.set(.dark, for: catalog.app.appearance)
 /// ```
 public struct SettingCatalog: SettingCatalogSection {
+    /// Shared immutable catalog instance so hot paths (such as SwiftUI
+    /// `@LiveSetting` view initializers) avoid reconstructing every section on
+    /// every render pass.
+    public static let shared = SettingCatalog()
+
     public let app = AppCatalogSection()
     public let terminal = TerminalCatalogSection()
     public let notifications = NotificationsCatalogSection()

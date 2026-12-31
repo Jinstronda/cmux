@@ -43,6 +43,7 @@ public actor JSONConfigStore {
     private let sourceEditor: JSONCPathEditor
     private let publisher: JSONConfigAtomicPublisher
     private let watcher: FileWatcher
+    private nonisolated let snapshotCache = JSONConfigSnapshotCache()
     private var targetWatcher: FileWatcher?
     private var watchedTargetPath: String?
 
@@ -276,6 +277,7 @@ public actor JSONConfigStore {
 
     private func handleFileChange() {
         cacheValid = false
+        snapshotCache.invalidate()
         refreshTargetWatcher()
         for continuation in subscribers.values {
             continuation.yield(())
@@ -319,13 +321,9 @@ public actor JSONConfigStore {
         cacheValid && cachedRootResolvedPath == resolvedPath
     }
 
-    /// Reads and decodes the config root from disk. A missing or empty file
-    /// decodes to an empty root; a present-but-unparseable file throws so
-    /// callers can refuse to overwrite it. `nonisolated` so the synchronous
-    /// ``snapshotValue(for:)`` can call it without hopping onto the actor; it
-    /// only touches the `nonisolated` `fileURL` and the `Sendable` `sanitizer`.
+    /// Reads and decodes the config root from disk using `snapshotCache`.
     private nonisolated func readFromDisk() throws -> [String: Any] {
-        try readFromDisk(at: fileURL)
+        try snapshotCache.read(at: fileURL) { try JSONConfigSnapshotCache.readParsedRoot(at: $0, sanitizer: sanitizer) }
     }
 
     /// The parsed root as it is on disk now, for synchronous readers such as
@@ -335,7 +333,7 @@ public actor JSONConfigStore {
     }
 
     private nonisolated func readFromDisk(at url: URL) throws -> [String: Any] {
-        try readDocument(at: url).root
+        try JSONConfigSnapshotCache.readParsedRoot(at: url, sanitizer: sanitizer)
     }
 
     /// Reads the parsed root and, for an existing non-empty file, its original
@@ -607,6 +605,7 @@ public actor JSONConfigStore {
             // subscribers so they converge on whichever entry won.
             cacheValid = false
             cachedRootResolvedPath = nil
+            snapshotCache.invalidate()
             for continuation in subscribers.values {
                 continuation.yield(())
             }
@@ -617,6 +616,7 @@ public actor JSONConfigStore {
         cachedRoot = writtenRoot
         cacheValid = true
         cachedRootResolvedPath = writeURL.path
+        snapshotCache.invalidate()
 
         // Notify subscribers of our own write directly rather than relying on
         // the file watcher to observe an atomic rename.
