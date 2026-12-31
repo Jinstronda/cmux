@@ -49,11 +49,25 @@ public struct JSONCSanitizer: Sendable {
     ///   one of the recognized encodings; ``Failure/unterminatedBlockComment``
     ///   if a `/*` block comment never closes.
     public func sanitize(_ data: Data) throws -> Data {
-        let source = try decode(data: data)
-        let withoutBOM = source.hasPrefix("\u{feff}") ? String(source.dropFirst()) : source
-        let withoutComments = try stripComments(withoutBOM)
-        let withoutTrailingCommas = stripTrailingCommas(withoutComments)
-        return Data(withoutTrailingCommas.utf8)
+        let encoding = detectedEncoding(for: data)
+        let utf8Data: Data
+        if let encoding, encoding != .utf8 {
+            guard let decoded = String(data: data, encoding: encoding) else {
+                throw Failure.invalidTextEncoding
+            }
+            let withoutBOM = decoded.hasPrefix("\u{feff}") ? String(decoded.dropFirst()) : decoded
+            utf8Data = Data(withoutBOM.utf8)
+        } else {
+            guard String(data: data, encoding: .utf8) != nil else {
+                throw Failure.invalidTextEncoding
+            }
+            if data.starts(with: [0xEF, 0xBB, 0xBF]) {
+                utf8Data = data.dropFirst(3)
+            } else {
+                utf8Data = data
+            }
+        }
+        return try sanitizeUTF8Bytes(utf8Data)
     }
 
     /// Errors produced by ``sanitize(_:)``.
@@ -82,107 +96,147 @@ public struct JSONCSanitizer: Sendable {
         return nil
     }
 
-    private func isLineTerminator(_ character: Character) -> Bool {
-        guard let scalar = character.unicodeScalars.first else { return false }
-        return scalar == "\n" || scalar == "\r"
-    }
+    /// Single-pass UTF-8 byte scanner that strips `//` and `/* */` comments
+    /// and trailing commas before `}` or `]` without Swift grapheme breaking.
+    ///
+    /// In UTF-8 no multibyte lead or continuation byte can equal any ASCII
+    /// JSON punctuation byte, so scanning raw bytes produces byte-for-byte
+    /// identical output to scalar/character stripping while running orders of
+    /// magnitude faster on large `cmux.json` files.
+    private func sanitizeUTF8Bytes(_ data: Data) throws -> Data {
+        try data.withUnsafeBytes { rawBuffer in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            var output: [UInt8] = []
+            output.reserveCapacity(count)
 
-    private func stripComments(_ source: String) throws -> String {
-        var result = ""
-        var index = source.startIndex
-        var inString = false
-        var isEscaped = false
-        while index < source.endIndex {
-            let character = source[index]
-            if inString {
-                result.append(character)
-                if isEscaped {
-                    isEscaped = false
-                } else if character == "\\" {
-                    isEscaped = true
-                } else if character == "\"" {
-                    inString = false
+            var index = 0
+            var inString = false
+            var isEscaped = false
+            var pendingCommaIndex: Int?
+
+            while index < count {
+                let byte = bytes[index]
+                if inString {
+                    output.append(byte)
+                    if isEscaped {
+                        isEscaped = false
+                    } else if byte == 0x5C { // '\'
+                        isEscaped = true
+                    } else if byte == 0x22 { // '"'
+                        inString = false
+                    }
+                    index += 1
+                    continue
                 }
-                index = source.index(after: index)
-                continue
-            }
-            if character == "\"" {
-                inString = true
-                result.append(character)
-                index = source.index(after: index)
-                continue
-            }
-            if character == "/" {
-                let next = source.index(after: index)
-                if next < source.endIndex {
-                    if source[next] == "/" {
-                        index = source.index(after: next)
-                        while index < source.endIndex, !isLineTerminator(source[index]) {
-                            index = source.index(after: index)
+
+                if byte == 0x22 { // '"'
+                    pendingCommaIndex = nil
+                    inString = true
+                    output.append(byte)
+                    index += 1
+                    continue
+                }
+
+                if byte == 0x2F, index + 1 < count { // '/'
+                    let next = bytes[index + 1]
+                    if next == 0x2F { // '//'
+                        index += 2
+                        while index < count, bytes[index] != 0x0A, bytes[index] != 0x0D {
+                            index += 1
                         }
                         continue
                     }
-                    if source[next] == "*" {
-                        index = source.index(after: next)
+                    if next == 0x2A { // '/*'
+                        index += 2
                         var didClose = false
-                        while index < source.endIndex {
-                            let following = source.index(after: index)
-                            if source[index] == "*", following < source.endIndex, source[following] == "/" {
-                                index = source.index(after: following)
+                        while index < count {
+                            if bytes[index] == 0x2A, index + 1 < count, bytes[index + 1] == 0x2F {
+                                index += 2
                                 didClose = true
                                 break
                             }
-                            index = following
+                            index += 1
                         }
                         guard didClose else { throw Failure.unterminatedBlockComment }
                         continue
                     }
                 }
-            }
-            result.append(character)
-            index = source.index(after: index)
-        }
-        return result
-    }
 
-    private func stripTrailingCommas(_ source: String) -> String {
-        var result = ""
-        var index = source.startIndex
-        var inString = false
-        var isEscaped = false
-        while index < source.endIndex {
-            let character = source[index]
-            if inString {
-                result.append(character)
-                if isEscaped {
-                    isEscaped = false
-                } else if character == "\\" {
-                    isEscaped = true
-                } else if character == "\"" {
-                    inString = false
-                }
-                index = source.index(after: index)
-                continue
-            }
-            if character == "\"" {
-                inString = true
-                result.append(character)
-                index = source.index(after: index)
-                continue
-            }
-            if character == "," {
-                var lookahead = source.index(after: index)
-                while lookahead < source.endIndex, source[lookahead].isWhitespace {
-                    lookahead = source.index(after: lookahead)
-                }
-                if lookahead < source.endIndex, source[lookahead] == "}" || source[lookahead] == "]" {
-                    index = source.index(after: index)
+                if byte == 0x2C { // ','
+                    pendingCommaIndex = output.count
+                    output.append(byte)
+                    index += 1
                     continue
                 }
+
+                if byte == 0x7D || byte == 0x5D { // '}' or ']'
+                    if let commaIndex = pendingCommaIndex {
+                        output.remove(at: commaIndex)
+                        pendingCommaIndex = nil
+                    }
+                    output.append(byte)
+                    index += 1
+                    continue
+                }
+
+                if pendingCommaIndex != nil {
+                    if Self.isASCIIWhitespace(byte) {
+                        output.append(byte)
+                        index += 1
+                        continue
+                    }
+                    if byte >= 0x80 {
+                        let (scalarLength, isWhitespace) = Self.classifyUTF8ScalarWhitespace(
+                            in: bytes,
+                            at: index
+                        )
+                        if !isWhitespace {
+                            pendingCommaIndex = nil
+                        }
+                        let end = min(index + scalarLength, count)
+                        while index < end {
+                            output.append(bytes[index])
+                            index += 1
+                        }
+                        continue
+                    }
+                    pendingCommaIndex = nil
+                }
+
+                output.append(byte)
+                index += 1
             }
-            result.append(character)
-            index = source.index(after: index)
+
+            return Data(output)
         }
-        return result
+    }
+
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || byte == 0x09 || byte == 0x0A || byte == 0x0D || byte == 0x0B || byte == 0x0C
+    }
+
+    private static func classifyUTF8ScalarWhitespace(
+        in bytes: UnsafeBufferPointer<UInt8>,
+        at index: Int
+    ) -> (length: Int, isWhitespace: Bool) {
+        let lead = bytes[index]
+        let length: Int
+        if lead < 0xE0 {
+            length = 2
+        } else if lead < 0xF0 {
+            length = 3
+        } else {
+            length = 4
+        }
+        guard index + length <= bytes.count else {
+            return (1, false)
+        }
+        let slice = UnsafeBufferPointer(rebasing: bytes[index..<(index + length)])
+        guard let decoded = String(bytes: slice, encoding: .utf8),
+              let first = decoded.first else {
+            return (length, false)
+        }
+        return (length, first.isWhitespace)
     }
 }

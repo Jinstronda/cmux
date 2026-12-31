@@ -114,6 +114,19 @@ struct DarwinResourceSamplingTests {
         #expect(info.pbi_start_tvsec > 0)
     }
 
+    @Test("Bulk KERN_PROC_ALL capture returns complete live topology including current process")
+    func bulkCaptureIncludesCurrentProcessWithMatchingFields() throws {
+        let listing = DarwinProcessEnumerator().capture()
+        #expect(listing.isComplete)
+        #expect(!listing.isTruncated)
+        #expect(listing.missingProcessCount == 0)
+        let current = try #require(listing.processes.first { $0.pbi_pid == UInt32(getpid()) })
+        #expect(current.pbi_ppid == UInt32(getppid()))
+        #expect(current.pbi_pgid == UInt32(getpgrp()))
+        #expect(current.pbi_uid == getuid())
+        #expect(current.pbi_start_tvsec > 0)
+    }
+
     @Test("FD telemetry distinguishes allocated slots from actual open descriptors")
     func liveDescriptorTypesAreMeasured() throws {
         let pipe = Pipe()

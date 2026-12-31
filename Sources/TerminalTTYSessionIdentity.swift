@@ -20,19 +20,28 @@ struct TerminalTTYSessionIdentity: Equatable, Sendable {
         let deviceName = trimmedName.split(separator: "/").last.map(String.init) ?? trimmedName
         // Do not open the reported PTY here. On macOS, a blocked opener can
         // hold the device lock before PTY carrier handling sees O_NONBLOCK.
-        // This initializer is called from main-actor notification and port
-        // registration paths, so an open can freeze the entire app.
-        guard let sessionLeaderPID = Self.sessionLeaderPID(forDeviceNamed: deviceName) else {
+        // Derive the process identity directly from the KERN_PROC_TTY entry
+        // to avoid an extra KERN_PROC_PID sysctl.
+        guard let leader = Self.sessionLeaderProcess(forDeviceNamed: deviceName),
+              leader.kp_proc.p_stat != Int8(SZOMB) else {
             return nil
         }
-        guard let processIdentity = AgentPIDProcessIdentity(pid: sessionLeaderPID) else { return nil }
-        self.processIdentity = processIdentity
+        let started = leader.kp_proc.p_un.__p_starttime
+        self.processIdentity = AgentPIDProcessIdentity(
+            pid: leader.kp_proc.p_pid,
+            startSeconds: Int64(started.tv_sec),
+            startMicroseconds: Int64(started.tv_usec)
+        )
     }
 
     /// Finds the unique session leader for a controlling tty without opening
     /// the tty device. `KERN_PROC_TTY` reads the kernel process table by the
     /// device id and avoids the uninterruptible `open(2)` path entirely.
     static func sessionLeaderPID(forDeviceNamed deviceName: String) -> pid_t? {
+        sessionLeaderProcess(forDeviceNamed: deviceName)?.kp_proc.p_pid
+    }
+
+    private static func sessionLeaderProcess(forDeviceNamed deviceName: String) -> kinfo_proc? {
         var metadata = stat()
         // `Darwin.stat(...)` resolves to the `struct stat` initializer; the
         // device node is never a symlink, so `lstat` reads the same metadata.
@@ -62,6 +71,6 @@ struct TerminalTTYSessionIdentity: Equatable, Sendable {
             ($0.kp_eproc.e_flag & EPROC_SLEADER) != 0 && $0.kp_proc.p_pid > 1
         }
         guard leaders.count == 1 else { return nil }
-        return leaders[0].kp_proc.p_pid
+        return leaders[0]
     }
 }

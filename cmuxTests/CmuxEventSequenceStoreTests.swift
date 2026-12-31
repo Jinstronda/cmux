@@ -97,4 +97,48 @@ final class CmuxEventSequenceStoreTests: XCTestCase {
         XCTAssertEqual(values.count, 128)
         XCTAssertEqual(Set(values).count, values.count)
     }
+
+    func testRetainedRingCompactsAndPreservesNewestEventsBeyondCompactionThreshold() {
+        let bus = CmuxEventBus(retainedEventLimit: 8)
+        for index in 1...600 {
+            bus.publish(
+                name: "ring.event",
+                category: "test",
+                source: "unit",
+                payload: ["index": index]
+            )
+        }
+
+        let retained = bus.retainedSnapshot()
+        XCTAssertEqual(retained.count, 8)
+        XCTAssertEqual(retained.compactMap { CmuxEventBus.int64($0["seq"]) }, Array(593...600))
+
+        let snapshot = bus.subscribe(afterSequence: 597, names: [], categories: [])
+        defer { bus.unsubscribe(snapshot.subscription) }
+        XCTAssertEqual(snapshot.replay.compactMap { CmuxEventBus.int64($0["seq"]) }, [598, 599, 600])
+        XCTAssertEqual((snapshot.ack["resume"] as? [String: Any])?["gap"] as? Bool, false)
+    }
+
+    func testSanitizedJSONValueHandlesOptionalNilAndNonFiniteFloatsWithoutMirrorFastPathRegression() throws {
+        let optionalNil: String? = nil
+        let optionalSome: String? = "present"
+        let clean = try XCTUnwrap(CmuxEventBus.sanitizedJSONValue([
+            "nil_opt": optionalNil as Any,
+            "some_opt": optionalSome as Any,
+            "nan_val": Double.nan,
+            "inf_val": Double.infinity,
+            "zero": NSNumber(value: Int64(0)),
+            "one": NSNumber(value: Int64(1)),
+            "truth": true
+        ]) as? [String: Any])
+
+        XCTAssertTrue(clean["nil_opt"] is NSNull)
+        XCTAssertEqual(clean["some_opt"] as? String, "present")
+        XCTAssertTrue(clean["nan_val"] is NSNull)
+        XCTAssertTrue(clean["inf_val"] is NSNull)
+        let line = try XCTUnwrap(CmuxEventBus.encodeLine(clean))
+        XCTAssertTrue(line.contains("\"zero\":0"))
+        XCTAssertTrue(line.contains("\"one\":1"))
+        XCTAssertTrue(line.contains("\"truth\":true"))
+    }
 }

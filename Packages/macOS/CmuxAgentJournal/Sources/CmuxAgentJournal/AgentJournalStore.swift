@@ -176,25 +176,28 @@ public final class AgentJournalStore: @unchecked Sendable {
         try withDatabase { database in
             let statement = try database.prepare(
                 """
-                SELECT sequence, event_id, schema_version, kind, occurred_at_ms, committed_at_ms,
-                       source, agent_key, session_id, workspace_id, surface_id,
-                       unattributed_reason, is_subagent, pending_work, native_event,
-                       declared_phase, detail
-                FROM agent_journal WHERE sequence > ?1 ORDER BY sequence ASC LIMIT ?2;
+                SELECT j.sequence, j.event_id, j.schema_version, j.kind, j.occurred_at_ms, j.committed_at_ms,
+                       j.source, j.agent_key, j.session_id, j.workspace_id, j.surface_id,
+                       j.unattributed_reason, j.is_subagent, j.pending_work, j.native_event,
+                       j.declared_phase, j.detail, a.context
+                FROM agent_journal j
+                LEFT JOIN agent_attention_context a ON a.event_id = j.event_id
+                WHERE j.sequence > ?1 ORDER BY j.sequence ASC LIMIT ?2;
                 """
             )
             defer { sqlite3_finalize(statement) }
             try database.bind(statement: statement, parameters: [
                 .int(afterSequence),
-                .int(Int64(max(0, limit))),
+                .int(Int64(max(0, limit)))
             ])
+            let attentionDecoder = JSONDecoder()
             var events: [AgentJournalEvent] = []
             var scannedThrough: Int64 = 0
             var skipped: [Int64] = []
             while database.step(statement) == SQLITE_ROW {
                 let sequence = database.columnInt64(statement, 0)
                 scannedThrough = max(scannedThrough, sequence)
-                if let event = Self.decodeRow(database, statement) {
+                if let event = Self.decodeRow(database, statement, attentionDecoder: attentionDecoder) {
                     events.append(event)
                 } else {
                     skipped.append(sequence)
@@ -362,22 +365,25 @@ public final class AgentJournalStore: @unchecked Sendable {
     ) throws -> AgentJournalEvent? {
         let statement = try database.prepare(
             """
-            SELECT sequence, event_id, schema_version, kind, occurred_at_ms, committed_at_ms,
-                   source, agent_key, session_id, workspace_id, surface_id,
-                   unattributed_reason, is_subagent, pending_work, native_event,
-                   declared_phase, detail
-            FROM agent_journal WHERE event_id = ?1;
+            SELECT j.sequence, j.event_id, j.schema_version, j.kind, j.occurred_at_ms, j.committed_at_ms,
+                   j.source, j.agent_key, j.session_id, j.workspace_id, j.surface_id,
+                   j.unattributed_reason, j.is_subagent, j.pending_work, j.native_event,
+                   j.declared_phase, j.detail, a.context
+            FROM agent_journal j
+            LEFT JOIN agent_attention_context a ON a.event_id = j.event_id
+            WHERE j.event_id = ?1;
             """
         )
         defer { sqlite3_finalize(statement) }
         try database.bind(statement: statement, parameters: [.text(eventId)])
         guard database.step(statement) == SQLITE_ROW else { return nil }
-        return decodeRow(database, statement)
+        return decodeRow(database, statement, attentionDecoder: JSONDecoder())
     }
 
     private static func decodeRow(
         _ database: AgentJournalDatabase,
-        _ statement: OpaquePointer?
+        _ statement: OpaquePointer?,
+        attentionDecoder: JSONDecoder
     ) -> AgentJournalEvent? {
         guard let kindRaw = database.columnText(statement, 3),
               let kind = AgentJournalEventKind(rawValue: kindRaw),
@@ -407,10 +413,15 @@ public final class AgentJournalStore: @unchecked Sendable {
         // An unreadable context row is not an absent one: dropping it would turn
         // a legitimate retry into an idempotency conflict and strip request
         // identity from replay. Skipping the row keeps it visible as a gap.
-        do {
-            draft.attention = try Self.readAttention(database, eventId: eventId)
-        } catch {
-            return nil
+        if let attentionJSON = database.columnText(statement, 17) {
+            do {
+                draft.attention = try attentionDecoder.decode(
+                    AgentAttentionContext.self,
+                    from: Data(attentionJSON.utf8)
+                )
+            } catch {
+                return nil
+            }
         }
         return AgentJournalEvent(
             sequence: database.columnInt64(statement, 0),

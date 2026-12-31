@@ -303,12 +303,11 @@ extension TerminalController {
     }
 
     /// Deliberately NOT coalesced: a scoped `ports_kick` queued after a TTY
-    /// report must drain after the registration (`PortScanner.kick` no-ops
-    /// for unregistered TTYs), and replace-key coalescing would let a
-    /// repeated report jump behind an already-queued kick. `report_tty`
-    /// fires once per shell start, not per prompt, so unbounded growth is
-    /// not a practical concern on this path.
+    /// report must drain after registration (`PortScanner.kick` no-ops for
+    /// unregistered TTYs). `report_tty` fires once per shell start, not per
+    /// prompt. TTY session identity is resolved off-main to avoid `sysctl` hangs.
     nonisolated func controlSidebarScheduleScopedTTY(scope: ControlSidebarPanelScope, ttyName: String) {
+        let sessionIdentity = TerminalTTYSessionIdentity(ttyName: ttyName)
         TerminalMutationBus.shared.enqueueMainActorMutation {
             guard let tabManager = AppDelegate.shared?.tabManagerFor(tabId: scope.workspaceID),
                   let tab = tabManager.tabs.first(where: { $0.id == scope.workspaceID }) else {
@@ -322,7 +321,7 @@ extension TerminalController {
                 tab.syncRemotePortScanTTYs()
                 _ = tab.applyPendingRemoteSurfacePortKickIfNeeded(to: scope.panelID)
             } else {
-                PortScanner.shared.registerTTY(workspaceId: scope.workspaceID, panelId: scope.panelID, ttyName: ttyName)
+                PortScanner.shared.registerTTY(workspaceId: scope.workspaceID, panelId: scope.panelID, ttyName: ttyName, precomputedSessionIdentity: .some(sessionIdentity))
             }
         }
     }

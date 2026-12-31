@@ -255,3 +255,209 @@ final class CmuxEventLogWriter: @unchecked Sendable {
         return size.uint64Value
     }
 }
+
+extension CmuxEventBus {
+    /// Restores the most recent event window from the append-only log without
+    /// duplicating the multi-megabyte log into Swift `String` slices.
+    static func loadPersistedEvents(
+        eventLogURL: URL,
+        maxEventLogBytes: UInt64,
+        retainedEventLimit: Int
+    ) -> PersistedEventRestore {
+        let rotatedURL = eventLogURL.appendingPathExtension("1")
+        var loaded: [[String: Any]] = []
+        var gap = false
+        var needsRewrite = false
+
+        for url in [rotatedURL, eventLogURL] {
+            guard FileManager.default.fileExists(atPath: url.path) else { continue }
+            guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  let size = attributes[.size] as? NSNumber,
+                  size.uint64Value <= maxEventLogBytes,
+                  let data = try? Data(contentsOf: url),
+                  isValidUTF8(data) else {
+                gap = true
+                continue
+            }
+
+            data.withUnsafeBytes { rawBuffer in
+                guard let baseAddress = rawBuffer.baseAddress else { return }
+                let bytes = rawBuffer.bindMemory(to: UInt8.self)
+                let count = bytes.count
+                var lineStart = 0
+
+                while lineStart < count {
+                    autoreleasepool {
+                        var linesInPool = 0
+                        while lineStart < count, linesInPool < 256 {
+                            while lineStart < count, bytes[lineStart] == 0x0A || bytes[lineStart] == 0x0D {
+                                lineStart += 1
+                            }
+                            guard lineStart < count else { break }
+                            var lineEnd = lineStart
+                            while lineEnd < count, bytes[lineEnd] != 0x0A, bytes[lineEnd] != 0x0D {
+                                lineEnd += 1
+                            }
+                            let slice = Data(
+                                bytesNoCopy: UnsafeMutableRawPointer(mutating: baseAddress.advanced(by: lineStart)),
+                                count: lineEnd - lineStart,
+                                deallocator: .none
+                            )
+                            if let object = try? JSONSerialization.jsonObject(with: slice) as? [String: Any],
+                               object["type"] as? String == "event",
+                               let sequence = int64(object["seq"]),
+                               sequence > 0 {
+                                loaded.append(object)
+                            } else {
+                                gap = true
+                                needsRewrite = true
+                            }
+                            lineStart = lineEnd
+                            linesInPool += 1
+                        }
+                    }
+                }
+            }
+        }
+
+        let sequenceStore = CmuxEventSequenceStore(eventLogURL: eventLogURL)
+        let persistedHighWater = sequenceStore.current()
+        var originalSequences = Set<Int64>()
+        originalSequences.reserveCapacity(loaded.count)
+        var duplicateCount = 0
+        var originalMaximum: Int64 = 0
+        for event in loaded {
+            guard let sequence = int64(event["seq"]) else { continue }
+            if !originalSequences.insert(sequence).inserted { duplicateCount += 1 }
+            originalMaximum = max(originalMaximum, sequence)
+        }
+        let rebaseRange = duplicateCount > 0
+            ? sequenceStore.reserve(count: duplicateCount, minimum: max(originalMaximum, persistedHighWater))
+            : nil
+
+        var highestSequence: Int64 = originalMaximum
+        if duplicateCount > 0 {
+            highestSequence = 0
+            var seenSequences = Set<Int64>()
+            seenSequences.reserveCapacity(loaded.count)
+            var nextRebaseSequence = rebaseRange?.start
+            var writeIndex = 0
+            for readIndex in 0..<loaded.count {
+                var event = loaded[readIndex]
+                guard let originalSequence = int64(event["seq"]) else { continue }
+                let normalizedSequence: Int64
+                if seenSequences.contains(originalSequence) {
+                    guard let rebaseSequence = nextRebaseSequence else {
+                        gap = true
+                        needsRewrite = true
+                        continue
+                    }
+                    normalizedSequence = rebaseSequence
+                    nextRebaseSequence = rebaseSequence < Int64.max ? rebaseSequence + 1 : nil
+                } else {
+                    normalizedSequence = originalSequence
+                }
+                if normalizedSequence != originalSequence {
+                    event["legacy_seq"] = NSNumber(value: originalSequence)
+                    event["seq"] = NSNumber(value: normalizedSequence)
+                    needsRewrite = true
+                }
+                loaded[writeIndex] = event
+                writeIndex += 1
+                seenSequences.insert(normalizedSequence)
+                highestSequence = max(highestSequence, normalizedSequence)
+            }
+            if writeIndex < loaded.count {
+                loaded.removeSubrange(writeIndex..<loaded.count)
+            }
+        }
+
+        loaded.sort { (int64($0["seq"]) ?? 0) < (int64($1["seq"]) ?? 0) }
+        let nextSequence = max(highestSequence, persistedHighWater) + 1
+        let retainedWindow = Array(loaded.suffix(max(1, retainedEventLimit)))
+
+        return PersistedEventRestore(
+            events: retainedWindow,
+            allEvents: needsRewrite ? loaded : [],
+            nextSequence: nextSequence,
+            gap: gap,
+            needsRewrite: needsRewrite
+        )
+    }
+
+    static func rewritePersistedEvents(
+        _ events: [[String: Any]],
+        eventLogURL: URL,
+        maxEventLogBytes: UInt64
+    ) {
+        let fileManager = FileManager.default
+        var segments: [[String]] = [[]]
+        var currentSize: UInt64 = 0
+
+        for event in events {
+            var persistedEvent = event
+            persistedEvent.removeValue(forKey: "legacy_seq")
+            guard let line = encodeLine(persistedEvent) else { return }
+            let lineBytes = UInt64(line.utf8.count) + 1
+            guard lineBytes <= maxEventLogBytes else { return }
+            if currentSize > 0, currentSize + lineBytes > maxEventLogBytes {
+                segments.append([])
+                currentSize = 0
+            }
+            segments[segments.count - 1].append(line)
+            currentSize += lineBytes
+        }
+
+        if segments.count > 2 { segments = Array(segments.suffix(2)) }
+
+        do {
+            try fileManager.createDirectory(
+                at: eventLogURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            let rotatedURL = eventLogURL.appendingPathExtension("1")
+            if segments.count == 2 {
+                try Data((segments[0].joined(separator: "\n") + "\n").utf8)
+                    .write(to: rotatedURL, options: .atomic)
+            } else if fileManager.fileExists(atPath: rotatedURL.path) {
+                try fileManager.removeItem(at: rotatedURL)
+            }
+            let current = segments.last ?? []
+            try Data((current.isEmpty ? "" : current.joined(separator: "\n") + "\n").utf8)
+                .write(to: eventLogURL, options: .atomic)
+        } catch {
+            // Recovery remains usable in memory; the next restore will retry the rewrite.
+        }
+    }
+
+    private static func isValidUTF8(_ data: Data) -> Bool {
+        data.withUnsafeBytes { rawBuffer in
+            let bytes = rawBuffer.bindMemory(to: UInt8.self)
+            let count = bytes.count
+            var i = 0
+            while i < count {
+                let b0 = bytes[i]
+                if b0 < 0x80 { i += 1; continue }
+                if b0 >= 0xC2 && b0 <= 0xDF {
+                    guard i + 1 < count, (bytes[i + 1] & 0xC0) == 0x80 else { return false }
+                    i += 2
+                } else if b0 >= 0xE0 && b0 <= 0xEF {
+                    guard i + 2 < count else { return false }
+                    let b1 = bytes[i + 1], b2 = bytes[i + 2]
+                    guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80 else { return false }
+                    if (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0) { return false }
+                    i += 3
+                } else if b0 >= 0xF0 && b0 <= 0xF4 {
+                    guard i + 3 < count else { return false }
+                    let b1 = bytes[i + 1], b2 = bytes[i + 2], b3 = bytes[i + 3]
+                    guard (b1 & 0xC0) == 0x80, (b2 & 0xC0) == 0x80, (b3 & 0xC0) == 0x80 else { return false }
+                    if (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 > 0x8F) { return false }
+                    i += 4
+                } else {
+                    return false
+                }
+            }
+            return true
+        }
+    }
+}

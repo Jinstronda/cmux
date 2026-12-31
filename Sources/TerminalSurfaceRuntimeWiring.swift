@@ -76,7 +76,7 @@ struct TerminalSurfaceViewFactory: TerminalSurfaceViewProviding {
 @MainActor
 final class TerminalSurfaceSpawnPolicyBridge: TerminalSurfaceSpawnPolicyProviding {
     private let computerUseConfigStore = JSONConfigStore(fileURL: CmuxConfigLocation().userConfigFile)
-    private let computerUseEnabledKey = SettingCatalog().computerUse.enabled
+    private let computerUseEnabledKey = SettingCatalog.shared.computerUse.enabled
 
     func currentSpawnPolicy() -> TerminalSurfaceSpawnPolicy {
         let integrations = AgentIntegrationSettingsStore(defaults: .standard)

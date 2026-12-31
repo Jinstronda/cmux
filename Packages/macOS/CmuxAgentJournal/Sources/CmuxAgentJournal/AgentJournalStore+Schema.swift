@@ -25,6 +25,9 @@ extension AgentJournalStore {
             );
             CREATE INDEX IF NOT EXISTS agent_journal_by_surface_sequence
                 ON agent_journal(surface_id, sequence);
+            CREATE INDEX IF NOT EXISTS agent_journal_by_session_sequence
+                ON agent_journal(session_id, sequence)
+                WHERE session_id IS NOT NULL;
             CREATE TABLE IF NOT EXISTS surface_alias (
                 old_surface_id TEXT PRIMARY KEY NOT NULL,
                 new_surface_id TEXT NOT NULL
@@ -64,6 +67,23 @@ extension AgentJournalStore {
     static func pruneIfNeeded(_ database: AgentJournalDatabase,
                               maximumCount: Int = maximumEventCountAtOpen,
                               retainedCount: Int = retainedEventCountAfterPrune) throws {
+        guard maximumCount >= 0 else { return }
+        // Sequence is strictly monotonic (`INTEGER PRIMARY KEY AUTOINCREMENT`),
+        // so row count can never exceed `(max - min) + 1`. Two O(log N) edge
+        // seeks avoid scanning the entire unique `event_id` index on every open.
+        guard let minSequence = try scalarInt64(
+            database,
+            "SELECT sequence FROM agent_journal ORDER BY sequence ASC LIMIT 1;",
+            binding: []
+        ),
+        let maxSequence = try scalarInt64(
+            database,
+            "SELECT sequence FROM agent_journal ORDER BY sequence DESC LIMIT 1;",
+            binding: []
+        ) else { return }
+        let span = maxSequence >= minSequence ? (maxSequence &- minSequence) : 0
+        guard span >= Int64(maximumCount) else { return }
+
         let count = try scalarInt64(
             database,
             "SELECT COUNT(*) FROM agent_journal;",
@@ -88,10 +108,16 @@ extension AgentJournalStore {
                 """
             )
             try database.exec(
+                """
+                DELETE FROM agent_attention_context
+                WHERE event_id IN (SELECT event_id FROM agent_journal WHERE sequence < ?1);
+                """,
+                binding: [.int(cutoff)]
+            )
+            try database.exec(
                 "DELETE FROM agent_journal WHERE sequence < ?1;",
                 binding: [.int(cutoff)]
             )
-            try database.exec("DELETE FROM agent_attention_context WHERE event_id NOT IN (SELECT event_id FROM agent_journal);")
             try installImmutabilityTriggers(database)
         }
     }

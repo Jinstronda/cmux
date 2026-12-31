@@ -66,4 +66,39 @@ struct AgentJournalSessionTailTests {
         let readerTails = try AgentJournalSessionTailReader(databaseURL: url).sessionTails(occurredAtOrAfterMs: 500)
         #expect(Set(readerTails.map(\.sessionId)) == Set(byId.keys))
     }
+
+    @Test("latest top-level sessionStarted source wins and fallback source applies when none exists")
+    func latestTopLevelStartSourceWinsOverEarlierStartAndFallback() throws {
+        let url = FileManager.default.temporaryDirectory
+            .appendingPathComponent("agent-journal-tail-source-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("journal.sqlite3")
+        let store = try AgentJournalStore(databaseURL: url)
+        defer {
+            store.close()
+            try? FileManager.default.removeItem(at: url.deletingLastPathComponent())
+        }
+        func append(_ kind: AgentJournalEventKind, _ session: String, at ms: Int64, source: String) throws {
+            _ = try store.append(AgentJournalEventDraft(
+                kind: kind,
+                occurredAtMs: ms,
+                source: source,
+                agentKey: "claude_code",
+                sessionId: session,
+                workspaceId: UUID().uuidString,
+                surfaceId: UUID().uuidString,
+                isSubagent: false
+            ))
+        }
+        try append(.sessionStarted, "restarted", at: 1_000, source: "old-source")
+        try append(.sessionEnded, "restarted", at: 1_100, source: "zzz-source")
+        try append(.sessionStarted, "restarted", at: 1_200, source: "new-source")
+        try append(.turnStarted, "no-start", at: 1_300, source: "fallback-source")
+
+        let tails = try store.sessionTails(occurredAtOrAfterMs: 500)
+        let byId = Dictionary(uniqueKeysWithValues: tails.map { ($0.sessionId, $0) })
+        #expect(byId["restarted"]?.source == "new-source")
+        #expect(byId["restarted"]?.hasEnded == false)
+        #expect(byId["no-start"]?.source == "fallback-source")
+        #expect(byId["no-start"]?.hasEnded == false)
+    }
 }

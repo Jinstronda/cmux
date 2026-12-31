@@ -41,20 +41,89 @@ public struct TerminalArtifactPathDetector: Sendable {
 
     /// Returns path-like tokens in display order from plain or VT-escaped text.
     public func tokens(in text: String) -> [Token] {
-        Self.strippingTerminalEscapeSequences(text)
-            .split(whereSeparator: \.isWhitespace)
-            .compactMap { raw in
-                let candidate = Self.trimmedCandidate(String(raw))
-                guard Self.isPathLike(candidate) else { return nil }
-                return Token(path: candidate)
+        let stripped = Self.strippingTerminalEscapeSequences(text)
+        // Every path-like token requires at least one `/` (including `file://`).
+        guard stripped.utf8.contains(0x2F) else { return [] }
+
+        var tokens: [Token] = []
+        func appendIfPathLike(_ raw: String) {
+            let candidate = Self.trimmedCandidate(raw)
+            if Self.isPathLike(candidate) {
+                tokens.append(Token(path: candidate))
             }
+        }
+
+        // Scan UTF-8 bytes directly so tokens without `/` skip String
+        // allocation and Swift grapheme-cluster iteration completely.
+        let utf8 = stripped.utf8
+        let usedContiguous = utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+            let count = bytes.count
+            var index = 0
+            while index < count {
+                while index < count, Self.isASCIIWhitespace(bytes[index]) {
+                    index += 1
+                }
+                guard index < count else { break }
+                let start = index
+                var hasSlash = false
+                var hasNonASCII = false
+                while index < count, !Self.isASCIIWhitespace(bytes[index]) {
+                    let b = bytes[index]
+                    if b == 0x2F { hasSlash = true }
+                    else if b >= 0x80 { hasNonASCII = true }
+                    index += 1
+                }
+                guard hasSlash else { continue }
+                let raw = String(decoding: bytes[start..<index], as: UTF8.self)
+                if hasNonASCII {
+                    for part in raw.split(whereSeparator: \.isWhitespace) where part.utf8.contains(0x2F) {
+                        appendIfPathLike(String(part))
+                    }
+                } else {
+                    appendIfPathLike(raw)
+                }
+            }
+            return true
+        } ?? false
+
+        if !usedContiguous {
+            for raw in stripped.split(whereSeparator: \.isWhitespace) where raw.utf8.contains(0x2F) {
+                appendIfPathLike(String(raw))
+            }
+        }
+        return tokens
+    }
+
+    private static func isASCIIWhitespace(_ byte: UInt8) -> Bool {
+        byte == 0x20 || (byte >= 0x09 && byte <= 0x0D)
     }
 
     /// Removes VT escape sequences with one bounded scalar pass so raw screen
     /// exports can be tokenized without escape terminators contaminating paths.
     private static func strippingTerminalEscapeSequences(_ text: String) -> String {
+        // Fast path: plain text without ESC (0x1B) or UTF-8 C1 control bytes
+        // (U+0090..U+009F -> 0xC2 0x90..0x9F) needs no scalar copying.
+        let hasEscapeControl = text.utf8.withContiguousStorageIfAvailable { bytes -> Bool in
+            let count = bytes.count
+            var i = 0
+            while i < count {
+                let b = bytes[i]
+                if b == 0x1B { return true }
+                if b == 0xC2, i + 1 < count {
+                    let next = bytes[i + 1]
+                    if next >= 0x90 && next <= 0x9F { return true }
+                }
+                i += 1
+            }
+            return false
+        } ?? text.utf8.contains { $0 == 0x1B || $0 == 0xC2 }
+        if !hasEscapeControl {
+            return text
+        }
+
         let scalars = text.unicodeScalars
         var result = String.UnicodeScalarView()
+        result.reserveCapacity(text.utf8.count)
         var index = scalars.startIndex
         var state = EscapeScanState.text
 
@@ -138,11 +207,12 @@ public struct TerminalArtifactPathDetector: Sendable {
         return String(result)
     }
 
+    private static let leadingTrimCharacters = CharacterSet(charactersIn: "\"'`([{<")
+    private static let trailingTrimCharacters = CharacterSet(charactersIn: "\"'`)]}>,;:!?")
+
     private static func trimmedCandidate(_ token: String) -> String {
         var result = token
-        let leading = CharacterSet(charactersIn: "\"'`([{<")
-        let trailing = CharacterSet(charactersIn: "\"'`)]}>,;:!?")
-        result = result.trimmingCharacters(in: leading)
+        result = result.trimmingCharacters(in: Self.leadingTrimCharacters)
         if let destination = result.range(of: "]("),
            destination.upperBound < result.endIndex {
             let linked = String(result[destination.upperBound...])
@@ -151,7 +221,7 @@ public struct TerminalArtifactPathDetector: Sendable {
             }
         }
         while let scalar = result.unicodeScalars.last,
-              trailing.contains(scalar) || (scalar.value == 46 && !result.hasSuffix("..")) {
+              Self.trailingTrimCharacters.contains(scalar) || (scalar.value == 46 && !result.hasSuffix("..")) {
             result.removeLast()
         }
         if result.hasPrefix("file://"),
@@ -211,7 +281,30 @@ public struct TerminalArtifactPathDetector: Sendable {
         // "./notes.md" is already a deliberate path shape, so only absolute
         // candidates are held to it.
         guard candidate.hasPrefix("/") else { return true }
-        let standardized = (candidate as NSString).standardizingPath
-        return (standardized as NSString).pathComponents.count >= 2
+        var depth = 0
+        let utf8 = candidate.utf8
+        var index = utf8.startIndex
+        while index < utf8.endIndex {
+            while index < utf8.endIndex, utf8[index] == 0x2F {
+                index = utf8.index(after: index)
+            }
+            let segStart = index
+            while index < utf8.endIndex, utf8[index] != 0x2F {
+                index = utf8.index(after: index)
+            }
+            let segLen = utf8.distance(from: segStart, to: index)
+            if segLen == 0 { continue }
+            if segLen == 1, utf8[segStart] == 0x2E { // "."
+                continue
+            }
+            if segLen == 2,
+               utf8[segStart] == 0x2E,
+               utf8[utf8.index(after: segStart)] == 0x2E { // ".."
+                if depth > 0 { depth -= 1 }
+                continue
+            }
+            depth += 1
+        }
+        return depth >= 1
     }
 }
