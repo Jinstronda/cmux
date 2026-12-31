@@ -61,4 +61,28 @@ struct PortScannerTTYFreshnessTests {
 
         #expect(scanner.freshReportedTTYName(workspaceId: workspaceID, panelId: panelID) == nil)
     }
+
+    @Test("Precomputed session identity skips main-actor TTY identity lookup on registration")
+    func precomputedSessionIdentitySkipsProviderOnRegister() {
+        let identity = TerminalTTYSessionIdentity(
+            processIdentity: AgentPIDProcessIdentity(pid: 8362, startSeconds: 1, startMicroseconds: 0)
+        )
+        var providerCalls = 0
+        let scanner = PortScanner(ttySessionIdentityProvider: { _ in
+            providerCalls += 1
+            return identity
+        })
+        let workspaceID = UUID()
+        let panelID = UUID()
+
+        scanner.registerTTY(
+            workspaceId: workspaceID,
+            panelId: panelID,
+            ttyName: "/dev/ttys8362",
+            precomputedSessionIdentity: .some(identity)
+        )
+        #expect(providerCalls == 0)
+        #expect(scanner.freshReportedTTYName(workspaceId: workspaceID, panelId: panelID) == "/dev/ttys8362")
+        #expect(providerCalls == 1)
+    }
 }

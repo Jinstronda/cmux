@@ -63,10 +63,20 @@ extension CmuxTopProcessSnapshot {
     }
 
     // True when `pid` is still the same process (same start time) as the key.
+    // Prefer `proc_pidinfo(PROC_PIDTBSDINFO)` to avoid contending on the kernel
+    // `KERN_PROC` sysctl path for our own processes; fall back to `sysctl` only
+    // when libproc denies another user's process.
     static func processMatchesKey(
         _ pid: Int,
         _ expectedCacheKey: CmuxTopProcessScopeCacheKey
     ) -> Bool {
+        guard pid > 0, pid <= Int(Int32.max) else { return false }
+        var bsdInfo = proc_bsdinfo()
+        let size = MemoryLayout<proc_bsdinfo>.stride
+        if proc_pidinfo(Int32(pid), PROC_PIDTBSDINFO, 0, &bsdInfo, Int32(size)) == size,
+           Int(bsdInfo.pbi_pid) == pid {
+            return scopeCacheKey(from: bsdInfo) == expectedCacheKey
+        }
         guard let process = kinfoProc(for: pid) else { return false }
         return scopeCacheKey(from: process) == expectedCacheKey
     }

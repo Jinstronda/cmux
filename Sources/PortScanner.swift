@@ -124,12 +124,12 @@ final class PortScanner: @unchecked Sendable {
 
     /// Registers or replaces a panel's TTY lifecycle and clears its prior port ownership.
     @MainActor
-    func registerTTY(workspaceId: UUID, panelId: UUID, ttyName: String) {
+    func registerTTY(workspaceId: UUID, panelId: UUID, ttyName: String, precomputedSessionIdentity: TerminalTTYSessionIdentity?? = nil) {
         let key = PanelKey(workspaceId: workspaceId, panelId: panelId)
         guard let revision = publicationState.replacePanelLifecycle(
             key: key,
             ttyName: ttyName,
-            sessionIdentity: ttySessionIdentityProvider(ttyName)
+            sessionIdentity: precomputedSessionIdentity ?? ttySessionIdentityProvider(ttyName)
         ) else {
             return
         }

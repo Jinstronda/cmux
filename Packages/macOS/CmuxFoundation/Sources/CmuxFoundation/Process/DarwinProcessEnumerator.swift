@@ -5,25 +5,30 @@ public struct DarwinProcessEnumerator {
     private let listPIDs: (UnsafeMutableRawPointer?, Int32) -> Int32
     private let readProcess: (pid_t) -> proc_bsdinfo?
     private let processHasExited: (pid_t) -> Bool
+    private let captureBulk: (() -> DarwinProcessListing?)?
 
-    /// Creates an enumerator backed by Darwin's PID and public topology APIs.
+    /// Creates an enumerator backed by Darwin's public process-table snapshot,
+    /// falling back to per-PID inspection only if the bulk snapshot fails.
     public init() {
         let reader = DarwinProcessInfoReader()
         self.init(
             listPIDs: proc_listallpids,
             readProcess: reader.readBSDInfo,
-            processHasExited: reader.processHasExited
+            processHasExited: reader.processHasExited,
+            captureBulk: reader.captureAllBSDInfo
         )
     }
 
     init(
         listPIDs: @escaping (UnsafeMutableRawPointer?, Int32) -> Int32,
         readProcess: @escaping (pid_t) -> proc_bsdinfo?,
-        processHasExited: @escaping (pid_t) -> Bool = DarwinProcessInfoReader().processHasExited
+        processHasExited: @escaping (pid_t) -> Bool = DarwinProcessInfoReader().processHasExited,
+        captureBulk: (() -> DarwinProcessListing?)? = nil
     ) {
         self.listPIDs = listPIDs
         self.readProcess = readProcess
         self.processHasExited = processHasExited
+        self.captureBulk = captureBulk
     }
 
     /// Captures topology with at most three PID-buffer attempts.
@@ -32,6 +37,9 @@ public struct DarwinProcessEnumerator {
     /// cannot be read at all, is reported through ``DarwinProcessListing/isTruncated``.
     /// - Returns: Unique records with explicit truncation and missing-edge metadata.
     public func capture() -> DarwinProcessListing {
+        if let captureBulk, let bulk = captureBulk() {
+            return bulk
+        }
         let initialCount = Int(listPIDs(nil, 0))
         guard initialCount > 0 else {
             return DarwinProcessListing(
