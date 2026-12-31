@@ -49,24 +49,29 @@ public struct AgentJournalSessionTailReader: Sendable {
     }
 
     static func query(_ database: AgentJournalDatabase, occurredAtOrAfterMs: Int64) throws -> [AgentJournalSessionTail] {
+        // Aggregate once per top-level session, then resolve each surviving
+        // session's latest `agent.session.started` source by primary key.
+        // Avoids an O(sessions * rows) correlated scan on unindexed read-only DBs.
         let statement = try database.prepare(
             """
-            SELECT j.session_id,
-                   COALESCE(
-                       (SELECT s.source FROM agent_journal s
-                        WHERE s.session_id = j.session_id
-                          AND s.kind = 'agent.session.started'
-                          AND COALESCE(s.is_subagent, 0) = 0
-                        ORDER BY s.sequence DESC LIMIT 1),
-                       MAX(j.source)
-                   ),
-                   MAX(j.occurred_at_ms),
-                   MAX(CASE WHEN j.kind = 'agent.session.ended' THEN j.sequence END),
-                   MAX(CASE WHEN j.kind = 'agent.session.started' THEN j.sequence END)
-            FROM agent_journal j
-            WHERE j.session_id IS NOT NULL AND COALESCE(j.is_subagent, 0) = 0
-            GROUP BY j.session_id
-            HAVING MAX(j.occurred_at_ms) >= ?1;
+            WITH tails AS (
+                SELECT j.session_id,
+                       MAX(j.source) AS fallback_source,
+                       MAX(j.occurred_at_ms) AS last_occurred_at_ms,
+                       MAX(CASE WHEN j.kind = 'agent.session.ended' THEN j.sequence END) AS ended_seq,
+                       MAX(CASE WHEN j.kind = 'agent.session.started' THEN j.sequence END) AS started_seq
+                FROM agent_journal j
+                WHERE j.session_id IS NOT NULL AND COALESCE(j.is_subagent, 0) = 0
+                GROUP BY j.session_id
+                HAVING MAX(j.occurred_at_ms) >= ?1
+            )
+            SELECT t.session_id,
+                   COALESCE(s.source, t.fallback_source),
+                   t.last_occurred_at_ms,
+                   t.ended_seq,
+                   t.started_seq
+            FROM tails t
+            LEFT JOIN agent_journal s ON s.sequence = t.started_seq;
             """
         )
         defer { sqlite3_finalize(statement) }
