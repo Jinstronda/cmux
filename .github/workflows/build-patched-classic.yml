@@ -2,36 +2,94 @@ name: Build Patched Classic cmux (arm64)
 
 on:
   workflow_dispatch:
+    inputs:
+      clean_cache:
+        description: 'Ignore build caches and compile cold'
+        required: false
+        type: boolean
+        default: false
   push:
     branches:
       - joao
+    paths:
+      - "Sources/**"
+      - "CLI/**"
+      - "TunnelExtension/**"
+      - "Packages/**"
+      - "Native/**"
+      - "Resources/**"
+      - "Assets.xcassets/**"
+      - "AppIcon.icon/**"
+      - "vendor/**"
+      - "ghostty"
+      - "skills/**"
+      - "workers/cmux-paste-text/**"
+      - "THIRD_PARTY_LICENSES.md"
+      - ".gitmodules"
+      - ".xcode-version"
+      - "cmux.xcodeproj/**"
+      - "cmux-Bridging-Header.h"
+      - "ghostty.h"
+      - "*.entitlements"
+      - ".cargo/**"
+      - "scripts/download-prebuilt-ghosttykit.sh"
+      - "scripts/ghosttykit-checksums.txt"
+      - "scripts/select-ci-xcode.sh"
+      - "scripts/install-rust-ci.sh"
+      - "scripts/build-*.sh"
+      - "scripts/cmux-cua-*"
+      - "scripts/apply-cmux-cua-patch.sh"
+      - "scripts/setup-pam-tid.sh"
+      - "scripts/validate-xcframework-archive.py"
+      - "scripts/compress-markdown-viewer-assets.sh"
+      - "scripts/write-sidebar-extension-point.sh"
+      - "scripts/strip-cmux-cua-rpaths.sh"
+      - "scripts/run-diff-sidecar-cargo.sh"
+      - "scripts/verify-diff-sidecar-artifact.sh"
+      - "scripts/ci/xcode-pins.txt"
+      - "scripts/ci/init-submodule.sh"
+      - "scripts/ci/swiftpm-*"
+      - "scripts/ci/sanitize-xcode-source-packages-cache.py"
+      - "scripts/ci/prune-xcode-compilation-cache.py"
+      - "scripts/ci/run-with-helper-prebuild.py"
+      - "scripts/ci/prebuild-app-helpers.sh"
+      - ".github/workflows/build-patched-classic.yml"
 
 permissions:
   contents: read
 
+concurrency:
+  group: build-patched-classic-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-arm64:
     runs-on: macos-15
-    timeout-minutes: 120
+    timeout-minutes: 90
+    env:
+      CLEAN_CACHE: ${{ inputs.clean_cache == true && '1' || '0' }}
+      GHOSTTYKIT_ARCHIVE_CACHE_DIR: ${{ runner.temp }}/ghosttykit-cache
     steps:
-      - name: Checkout
+      - name: Checkout (blobless, no unused submodules)
         uses: actions/checkout@v4
         with:
-          submodules: recursive
+          filter: blob:none
           fetch-depth: 1
+          submodules: false
+          persist-credentials: false
+
+      - name: Initialize required submodules in parallel (ghostty + vendor/bonsplit)
+        run: |
+          set -euo pipefail
+          bash scripts/ci/init-submodule.sh ghostty &
+          pid_ghostty=$!
+          bash scripts/ci/init-submodule.sh vendor/bonsplit &
+          pid_bonsplit=$!
+          wait "$pid_ghostty"
+          wait "$pid_bonsplit"
 
       - name: Select Xcode
         run: ./scripts/select-ci-xcode.sh
-
-      - name: Cache Cargo and Swift packages
-        uses: actions/cache@v4
-        with:
-          path: |
-            .spm-cache
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cmux-classic-deps-${{ hashFiles('cmux.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'Native/DiffSidecar/Cargo.lock') }}
-          restore-keys: cmux-classic-deps-
 
       - name: Set up Rust
         run: ./scripts/install-rust-ci.sh
@@ -40,26 +98,239 @@ jobs:
         uses: actions/setup-go@v5
         with:
           go-version: "1.26.x"
-          cache: false
+          cache: true
+          cache-dependency-path: vendor/WireGuardKit/Sources/WireGuardKitGo/go.sum
 
-      - name: Download pre-built GhosttyKit.xcframework
-        run: ./scripts/download-prebuilt-ghosttykit.sh
-
-      - name: Build classic cmux (Release arm64)
+      - name: Compute build & cache keys
+        id: keys
         run: |
-          CMUX_SKIP_ZIG_BUILD=1 xcodebuild \
-            -scheme cmux \
-            -configuration Release \
-            -derivedDataPath build-arm64 \
-            -clonedSourcePackagesDirPath .spm-cache \
-            -destination 'generic/platform=macOS' \
-            ARCHS="arm64" \
-            ONLY_ACTIVE_ARCH=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            COMPILER_INDEX_STORE_ENABLE=NO \
-            SWIFT_COMPILATION_MODE=singlefile \
-            DEBUG_INFORMATION_FORMAT=dwarf \
-            build
+          set -euo pipefail
+          xcode_hash="$(xcodebuild -version | shasum -a 256 | cut -c1-16)"
+          rust_hash="$(rustc --version | shasum -a 256 | cut -c1-12)"
+          ghostty_sha="$(git rev-parse HEAD:ghostty)"
+          deps_hash="$(
+            {
+              shasum -a 256 cmux.xcodeproj/project.pbxproj
+              shasum -a 256 cmux.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved
+              printf '%s\n' "$ghostty_sha"
+              git rev-parse HEAD:Packages
+              git rev-parse HEAD:vendor
+            } | shasum -a 256 | cut -c1-24
+          )"
+          {
+            echo "xcode_hash=$xcode_hash"
+            echo "rust_hash=$rust_hash"
+            echo "ghostty_sha=$ghostty_sha"
+            echo "deps_hash=$deps_hash"
+          } >> "$GITHUB_OUTPUT"
+          bash scripts/ci/swiftpm-manifest-cache.sh key | sed 's/^/manifest_/' >> "$GITHUB_OUTPUT"
+
+      - name: Restore SwiftPM source packages cache
+        id: spm_cache
+        if: env.CLEAN_CACHE != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: .spm-cache
+          key: cmux-classic-spm-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmux.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'scripts/ci/swiftpm-cache-layout') }}
+          restore-keys: cmux-classic-spm-v2-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Sanitize restored SwiftPM workspace state
+        if: env.CLEAN_CACHE != '1'
+        run: python3 scripts/ci/sanitize-xcode-source-packages-cache.py .spm-cache
+
+      - name: Restore SwiftPM evaluated manifest cache
+        id: manifest_cache
+        if: env.CLEAN_CACHE != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/swiftpm-manifest-cache
+          key: ${{ steps.keys.outputs.manifest_key }}
+          restore-keys: ${{ steps.keys.outputs.manifest_prefix }}
+
+      - name: Install SwiftPM manifest cache
+        if: env.CLEAN_CACHE != '1' && steps.manifest_cache.outputs.cache-matched-key != ''
+        run: bash scripts/ci/swiftpm-manifest-cache.sh install "${{ runner.temp }}/swiftpm-manifest-cache"
+
+      - name: Restore Cargo, NucleoFFI & DiffSidecar cache
+        id: cargo_cache
+        if: env.CLEAN_CACHE != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            Native/CommandPaletteNucleoFFI/target
+            build-arm64/Build/Intermediates.noindex/cmux.build/Release/cmux.build/aarch64-apple-darwin
+          key: cmux-classic-cargo-v3-${{ steps.keys.outputs.rust_hash }}-${{ hashFiles('Native/DiffSidecar/Cargo.lock', 'Native/DiffSidecar/src/**', 'Native/CommandPaletteNucleoFFI/Cargo.lock', 'Native/CommandPaletteNucleoFFI/src/**') }}
+          restore-keys: cmux-classic-cargo-v3-${{ steps.keys.outputs.rust_hash }}-
+
+      - name: Restore cmux-cua Rust cache
+        id: cua_cache
+        if: env.CLEAN_CACHE != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/Library/Caches/cmux/cmux-cua
+          key: cmux-classic-cua-v1-${{ steps.keys.outputs.rust_hash }}-${{ hashFiles('scripts/build-cmux-cua.sh', 'scripts/apply-cmux-cua-patch.sh', 'scripts/cmux-cua-codex-delivery-mode.patch') }}
+          restore-keys: cmux-classic-cua-v1-${{ steps.keys.outputs.rust_hash }}-
+
+      - name: Restore GhosttyKit archive cache
+        id: ghostty_cache
+        if: env.CLEAN_CACHE != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/ghosttykit-cache
+          key: cmux-classic-ghosttykit-v1-${{ steps.keys.outputs.ghostty_sha }}-${{ hashFiles('scripts/ghosttykit-checksums.txt') }}
+
+      - name: Restore Xcode compilation cache (CAS, bounded 2 GB)
+        id: cas_cache
+        if: env.CLEAN_CACHE != '1'
+        uses: actions/cache/restore@v4
+        with:
+          path: build-arm64/CompilationCache.noindex
+          key: cmux-classic-cas-v1-${{ steps.keys.outputs.xcode_hash }}-${{ steps.keys.outputs.deps_hash }}
+          restore-keys: cmux-classic-cas-v1-${{ steps.keys.outputs.xcode_hash }}-
+
+      - name: Download pre-built GhosttyKit.xcframework & pre-fetch cmux-cua source
+        env:
+          CMUX_CUA_GIT_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ./scripts/download-prebuilt-ghosttykit.sh &
+          pid_gk=$!
+          ./scripts/build-cmux-cua.sh --source-only &
+          pid_cua=$!
+          wait "$pid_gk"
+          wait "$pid_cua"
+
+      - name: Resolve Swift packages (manifest-cached)
+        env:
+          FileSystemMode: checksum-only
+          SPM_CACHE_HIT: ${{ steps.spm_cache.outputs.cache-hit }}
+        run: |
+          set -euo pipefail
+          resolve_args=(
+            -scheme cmux
+            -derivedDataPath build-arm64
+            -clonedSourcePackagesDirPath .spm-cache
+            -packageCachePath "$PWD/.spm-cache/.package-cache"
+            -resolvePackageDependencies
+          )
+          if [ "$SPM_CACHE_HIT" = "true" ] && [ "$CLEAN_CACHE" != "1" ] \
+            && [ -d ".spm-cache/artifacts/sparkle/Sparkle/Sparkle.xcframework" ] \
+            && [ -d ".spm-cache/artifacts/sentry-cocoa/Sentry/Sentry.xcframework" ]; then
+            bash scripts/ci/swiftpm-manifest-cache.sh run xcodebuild "${resolve_args[@]}" -skipPackageUpdates \
+              || bash scripts/ci/swiftpm-manifest-cache.sh run xcodebuild "${resolve_args[@]}"
+          else
+            bash scripts/ci/swiftpm-manifest-cache.sh run xcodebuild "${resolve_args[@]}"
+          fi
+          bash scripts/ci/swiftpm-manifest-cache.sh stage "${{ runner.temp }}/swiftpm-manifest-cache" || true
+
+      - name: Build classic cmux (Release arm64, CAS + manifest-cached + helper prebuild)
+        env:
+          CMUX_SKIP_ZIG_BUILD: '1'
+          FileSystemMode: checksum-only
+        run: |
+          set -euo pipefail
+          START=$SECONDS
+          # Forward non-secret caller settings to Xcode script phases while keeping
+          # xcodebuild under swiftpm-manifest-cache.sh's fixed environment so SwiftPM
+          # hits the evaluated manifest cache (matches scripts/ci/compile-app-host-test-product.sh).
+          caller_settings=("CMUX_CALLER_PATH=$PATH")
+          while IFS= read -r name; do
+            case "$name" in
+              CMUX_CALLER_PATH|*TOKEN*|*SECRET*|*PASSWORD*|*_KEY) ;;
+              CI|HOME|TMPDIR|ZIG_REQUIRED|RUSTC|RUSTC_WRAPPER|RUSTFLAGS|CMUX_*|CARGO_*|RUSTUP_*|GO[A-Z]*|CGO_*)
+                caller_settings+=("$name=${!name}")
+                ;;
+            esac
+          done < <(compgen -e)
+
+          # Keep SWIFT_COMPILATION_MODE=singlefile (7 GB RAM runner OOMs on wholemodule; run 46897526779).
+          # Keep CMUX_CI_COMPILATION_CACHE_cmux=NO (Xcode 26.3 PCH invalidation bug on app target).
+          # Keep CAS capped at 2 GB (no per-SHA DerivedData cache) to stay safely under GitHub's 10 GB repo limit.
+          python3 scripts/ci/run-with-helper-prebuild.py \
+            --derived-data build-arm64 \
+            --configuration Release \
+            --archs arm64 \
+            --log "$RUNNER_TEMP/helper-prebuild.log" -- \
+            bash scripts/ci/swiftpm-manifest-cache.sh run \
+            xcodebuild \
+              -scheme cmux \
+              -configuration Release \
+              -derivedDataPath build-arm64 \
+              -clonedSourcePackagesDirPath .spm-cache \
+              -packageCachePath "$PWD/.spm-cache/.package-cache" \
+              -disableAutomaticPackageResolution \
+              -destination 'generic/platform=macOS' \
+              -showBuildTimingSummary \
+              "${caller_settings[@]}" \
+              ARCHS="arm64" \
+              ONLY_ACTIVE_ARCH=NO \
+              CODE_SIGNING_ALLOWED=NO \
+              COMPILER_INDEX_STORE_ENABLE=NO \
+              SWIFT_COMPILATION_MODE=singlefile \
+              DEBUG_INFORMATION_FORMAT="" \
+              GCC_GENERATE_DEBUGGING_SYMBOLS=NO \
+              SWIFT_ENABLE_PREFIX_MAPPING=YES \
+              CLANG_ENABLE_PREFIX_MAPPING=YES \
+              SWIFT_ENABLE_PROJECT_PREFIX_MAPPING=YES \
+              CLANG_ENABLE_PROJECT_PREFIX_MAPPING=YES \
+              'COMPILATION_CACHE_ENABLE_CACHING=$(CMUX_CI_COMPILATION_CACHE_$(TARGET_NAME):default=YES)' \
+              CMUX_CI_COMPILATION_CACHE_cmux=NO \
+              "COMPILATION_CACHE_CAS_PATH=$PWD/build-arm64/CompilationCache.noindex" \
+              COMPILATION_CACHE_LIMIT_SIZE=2147483648 \
+              build
+          echo "- Build classic cmux (Release arm64): $((SECONDS - START))s" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Prune stale Xcode compilation cache generations
+        if: success() && env.CLEAN_CACHE != '1'
+        run: python3 scripts/ci/prune-xcode-compilation-cache.py build-arm64/CompilationCache.noindex || true
+
+      - name: Save SwiftPM source cache
+        if: success() && env.CLEAN_CACHE != '1' && (github.ref == 'refs/heads/joao' || github.event_name == 'workflow_dispatch') && steps.spm_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: .spm-cache
+          key: cmux-classic-spm-v2-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('cmux.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/Package.resolved', 'scripts/ci/swiftpm-cache-layout') }}
+
+      - name: Save SwiftPM manifest cache
+        if: success() && env.CLEAN_CACHE != '1' && (github.ref == 'refs/heads/joao' || github.event_name == 'workflow_dispatch') && steps.manifest_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/swiftpm-manifest-cache
+          key: ${{ steps.keys.outputs.manifest_key }}
+
+      - name: Save Cargo, NucleoFFI & DiffSidecar cache
+        if: success() && env.CLEAN_CACHE != '1' && (github.ref == 'refs/heads/joao' || github.event_name == 'workflow_dispatch') && steps.cargo_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            Native/CommandPaletteNucleoFFI/target
+            build-arm64/Build/Intermediates.noindex/cmux.build/Release/cmux.build/aarch64-apple-darwin
+          key: cmux-classic-cargo-v3-${{ steps.keys.outputs.rust_hash }}-${{ hashFiles('Native/DiffSidecar/Cargo.lock', 'Native/DiffSidecar/src/**', 'Native/CommandPaletteNucleoFFI/Cargo.lock', 'Native/CommandPaletteNucleoFFI/src/**') }}
+
+      - name: Save cmux-cua Rust cache
+        if: success() && env.CLEAN_CACHE != '1' && (github.ref == 'refs/heads/joao' || github.event_name == 'workflow_dispatch') && steps.cua_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ~/Library/Caches/cmux/cmux-cua
+          key: cmux-classic-cua-v1-${{ steps.keys.outputs.rust_hash }}-${{ hashFiles('scripts/build-cmux-cua.sh', 'scripts/apply-cmux-cua-patch.sh', 'scripts/cmux-cua-codex-delivery-mode.patch') }}
+
+      - name: Save GhosttyKit archive cache
+        if: success() && env.CLEAN_CACHE != '1' && (github.ref == 'refs/heads/joao' || github.event_name == 'workflow_dispatch') && steps.ghostty_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: ${{ runner.temp }}/ghosttykit-cache
+          key: cmux-classic-ghosttykit-v1-${{ steps.keys.outputs.ghostty_sha }}-${{ hashFiles('scripts/ghosttykit-checksums.txt') }}
+
+      - name: Save Xcode compilation cache (CAS, bounded 2 GB)
+        if: success() && env.CLEAN_CACHE != '1' && (github.ref == 'refs/heads/joao' || github.event_name == 'workflow_dispatch') && steps.cas_cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: build-arm64/CompilationCache.noindex
+          key: cmux-classic-cas-v1-${{ steps.keys.outputs.xcode_hash }}-${{ steps.keys.outputs.deps_hash }}
 
       - name: Ad-hoc sign and package cmux.app
         run: |
